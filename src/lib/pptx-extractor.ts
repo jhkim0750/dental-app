@@ -2,29 +2,29 @@
 import JSZip from "jszip";
 
 export interface ExtractedSlide {
-    slideNumber: number;
-    stageNum: number | null;
-    isRevision: boolean;
-    revisionVersion: number; // ✨ 몇 번째 수정본인지 구분 (0: 원본, 1: 1차수정, 2: 2차수정...)
-    rawText: string;
-    annotatedElements: string[];
-    compositedImages: string[];
-  }
-  
-  export interface PptxTimelineSlide {
-    slideNumber: number;
-    stageNum: number | null;
-    isRevision: boolean;
-    revisionVersion: number; // ✨ 최신 수정본 타임라인 필터링용
-    url: string;
-  }
+  slideNumber: number;
+  stageNum: number | null;
+  isRevision: boolean;
+  revisionVersion: number; // 0: 원본, 1: 1차수정 세트, 2: 2차수정 세트...
+  rawText: string;
+  annotatedElements: string[];
+  compositedImages: string[];
+}
+
+export interface PptxTimelineSlide {
+  slideNumber: number;
+  stageNum: number | null;
+  isRevision: boolean;
+  revisionVersion: number;
+  url: string;
+}
 
 export interface PptxSummarySlide {
   slideNumber: number;
   stageNum: number | null;
-  kind: "shell" | "setup"; // '쉘 작업 노트'(최종 요약) 우선, 없으면 '셋업 작업 노트'
+  kind: "shell" | "setup";
   label: string;
-  url: string; // 슬라이드 전체를 렌더링한 고해상도 이미지 (Base64)
+  url: string;
 }
 
 export interface PptxEpisode {
@@ -39,7 +39,7 @@ export interface PptxEpisode {
   stepSummary: string;
   targetSlides: ExtractedSlide[];
   timelineImages: PptxTimelineSlide[];
-  summarySlides: PptxSummarySlide[]; // ✨ Work Summary 1번 슬라이드 삽입용 전체 슬라이드 이미지
+  summarySlides: PptxSummarySlide[];
 }
 
 export interface PptxScanResult {
@@ -72,15 +72,13 @@ interface ParagraphRenderItem {
   h: number;
 }
 
-interface TextItem {
-  text: string;
-  rawDigits: string;
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-  cx: number;
-  cy: number;
+interface VisualLineItem {
+  raw: string;        // 앞뒤 공백을 보존한 원본 줄 문자열
+  formatted: string;  // [RED:...] 태그가 포함된 문자열
+  x: number;          // 정렬 및 여백(lIns)이 반영된 실제 텍스트 시작 X좌표 (EMU)
+  y: number;          // 줄 상단 Y좌표 (EMU)
+  cy: number;         // 줄 수직 중앙 Y좌표 (EMU)
+  fontSizePt: number; // 실제 적용 폰트 크기 (pt)
 }
 
 interface LineItem {
@@ -90,6 +88,22 @@ interface LineItem {
   h: number;
   isHorizontal: boolean;
   isVertical: boolean;
+}
+
+interface CrossCandidate {
+  cx: number;
+  cy: number;
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+  ur: string[];
+  ul: string[];
+  lr: string[];
+  ll: string[];
+  inlineNotes: string[];
+  upperYs: number[];
+  lowerYs: number[];
 }
 
 interface OverlayShape {
@@ -229,13 +243,105 @@ async function loadThemeColors(zip: JSZip, parser: DOMParser): Promise<Record<st
   return map;
 }
 
+/**
+ * 파워포인트 기본 한글 폰트(맑은 고딕 기준) 글자 단위 폭(EMU) 정밀 추정
+ * 1 pt = 12,700 EMU
+ */
+function measureTextWidthEmu(str: string, fontSizePt: number): number {
+  const em = fontSizePt * 12700;
+  let total = 0;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    const code = ch.charCodeAt(0);
+    if (ch === " ") {
+      total += em * 0.352;
+    } else if (ch === "\t") {
+      total += em * 0.352 * 4;
+    } else if (
+      ch === "\u3000" ||
+      (code >= 0xac00 && code <= 0xd7a3) ||
+      (code >= 0x3130 && code <= 0x318f) ||
+      (code >= 0x4e00 && code <= 0x9fff)
+    ) {
+      total += em * 1.0;
+    } else if (code >= 0x30 && code <= 0x39) {
+      total += em * 0.554; // 숫자 0-9
+    } else if ("^/:.,()-~|+*".includes(ch)) {
+      total += em * 0.38;
+    } else if (code >= 0x41 && code <= 0x5a) {
+      total += em * 0.65; // 영문 대문자
+    } else if (code >= 0x61 && code <= 0x7a) {
+      total += em * 0.53; // 영문 소문자
+    } else {
+      total += em * 0.55;
+    }
+  }
+  return total;
+}
+
+/**
+ * "3^2" 또는 "2^3" 처럼 치아 사이(^) 표기일 때 뒤쪽 큰 번호 하나만 반환
+ */
+function resolveSingleToothChar(token: string): string {
+  if (token.includes("^")) {
+    const parts = token
+      .split("^")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (parts.length >= 2) {
+      return parts.reduce((best, cur) => {
+        const bVal = /\d/.test(best) ? parseInt(best, 10) : best.toUpperCase().charCodeAt(0);
+        const cVal = /\d/.test(cur) ? parseInt(cur, 10) : cur.toUpperCase().charCodeAt(0);
+        return cVal > bVal ? cur : best;
+      });
+    }
+  }
+  return token.trim();
+}
+
+function convertQuadrantTokensToFDI(
+  urTokens: string[],
+  ulTokens: string[],
+  lrTokens: string[],
+  llTokens: string[]
+) {
+  const mapList = (list: string[], permPrefix: number, decPrefix: number): string[] => {
+    const result: string[] = [];
+    for (const rawTok of list) {
+      const ch = resolveSingleToothChar(rawTok);
+      let fdi = "";
+      if (/^[1-8]$/.test(ch)) {
+        fdi = `${permPrefix}${ch}`;
+      } else if (/^[A-Ea-e]$/.test(ch)) {
+        const idx = ch.toUpperCase().charCodeAt(0) - 64;
+        fdi = `${decPrefix}${idx}`;
+      }
+      if (fdi && !result.includes(fdi)) {
+        result.push(fdi);
+      }
+    }
+    return result;
+  };
+
+  const upper = [...mapList(urTokens, 1, 5), ...mapList(ulTokens, 2, 6)];
+  const lower = [...mapList(lrTokens, 4, 8), ...mapList(llTokens, 3, 7)];
+  return { upper, lower, all: [...upper, ...lower] };
+}
+
+function extractTokensFromCellString(str: string): string[] {
+  const matches = str.match(/[1-8A-Ea-e](?:\s*\^\s*[1-8A-Ea-e])?/g) || [];
+  return matches.map((m) => resolveSingleToothChar(m));
+}
+
 export async function extractPptxScanResult(file: File): Promise<PptxScanResult> {
   const zip = await JSZip.loadAsync(file);
   const parser = new DOMParser();
   const themeMap = await loadThemeColors(zip, parser);
 
-  let slideWidthEmu = 12192000; // 기본 16:9 와이드
+  let slideWidthEmu = 12192000;
   let slideHeightEmu = 6858000;
+  let defaultFontSzHundredths = 1800; // PPT 기본 텍스트 상자 크기 18pt
+
   if (zip.file("ppt/presentation.xml")) {
     const presStr = await zip.file("ppt/presentation.xml")!.async("string");
     const presDoc = parser.parseFromString(presStr, "application/xml");
@@ -243,6 +349,15 @@ export async function extractPptxScanResult(file: File): Promise<PptxScanResult>
     if (sldSz) {
       slideWidthEmu = parseInt(sldSz.getAttribute("cx") || "12192000", 10);
       slideHeightEmu = parseInt(sldSz.getAttribute("cy") || "6858000", 10);
+    }
+    const defaultTextStyle = findFirstDescendant(presDoc.documentElement, "defaultTextStyle");
+    if (defaultTextStyle) {
+      const lvl1pPr = findFirstDescendant(defaultTextStyle, "lvl1pPr");
+      const defRPr = lvl1pPr ? findFirstDescendant(lvl1pPr, "defRPr") : findFirstDescendant(defaultTextStyle, "defRPr");
+      const szAttr = defRPr?.getAttribute("sz");
+      if (szAttr) {
+        defaultFontSzHundredths = parseInt(szAttr, 10) || 1800;
+      }
     }
   }
 
@@ -291,7 +406,9 @@ export async function extractPptxScanResult(file: File): Promise<PptxScanResult>
   const allSummarySlides: PptxSummarySlide[] = [];
 
   let inRevisionZone = false;
-  let revisionVersionCounter = 0; // ✨ 수정 차수 카운터 (0이면 수정 전 원본)
+  let revisionVersionCounter = 0;
+  let currentRevisionTag = "";
+  let hasClosedCurrentRevNotes = false;
   let currentStageContext: number | null = 1;
 
   for (const slidePath of slideFiles) {
@@ -313,7 +430,7 @@ export async function extractPptxScanResult(file: File): Promise<PptxScanResult>
       });
     }
 
-    const textItems: TextItem[] = [];
+    const visualLines: VisualLineItem[] = [];
     const paragraphRenderItems: ParagraphRenderItem[] = [];
     const lineItems: LineItem[] = [];
     const overlayShapes: OverlayShape[] = [];
@@ -390,57 +507,137 @@ export async function extractPptxScanResult(file: File): Promise<PptxScanResult>
           const txBody = findDirectChild(node, "txBody");
           let hasText = false;
           if (txBody) {
+            const bodyPr = findDirectChild(txBody, "bodyPr");
+            const lIns = parseInt(bodyPr?.getAttribute("lIns") || "91440", 10);
+            const rIns = parseInt(bodyPr?.getAttribute("rIns") || "91440", 10);
+            const tIns = parseInt(bodyPr?.getAttribute("tIns") || "45720", 10);
+            const bIns = parseInt(bodyPr?.getAttribute("bIns") || "45720", 10);
+            const anchor = bodyPr?.getAttribute("anchor") || "t";
+
+            interface RawBoxLine {
+              raw: string;
+              formatted: string;
+              szHundredths: number;
+              algn: string;
+              runs: TextRunItem[];
+            }
+
+            const boxLines: RawBoxLine[] = [];
             const paragraphs = Array.from(txBody.children).filter((c) => getLocalTag(c) === "p");
-            const pCount = Math.max(1, paragraphs.length);
-            paragraphs.forEach((p, pIdx) => {
-              const runs = Array.from(p.getElementsByTagName("*")).filter((el) => getLocalTag(el) === "r");
-              let lineText = "";
-              let plainLine = "";
-              const renderRuns: TextRunItem[] = [];
 
-              for (const r of runs) {
-                const tNode = findDirectChild(r, "t");
-                const t = tNode?.textContent || "";
-                if (!t) continue;
-                const rPr = findDirectChild(r, "rPr");
-                const solidFill = rPr ? findDirectChild(rPr, "solidFill") : null;
-                const hex = extractColorHex(solidFill, themeMap);
-                const szAttr = parseInt(rPr?.getAttribute("sz") || "1400", 10); // 100분의 1 pt
-                const bold = rPr?.getAttribute("b") === "1";
+            for (const p of paragraphs) {
+              const pPr = findDirectChild(p, "pPr");
+              const algn = pPr?.getAttribute("algn") || "l";
+              const pDefRPr = pPr ? findDirectChild(pPr, "defRPr") : null;
+              const endParaRPr = findDirectChild(p, "endParaRPr");
+              const baseSz =
+                parseInt(
+                  pDefRPr?.getAttribute("sz") ||
+                    endParaRPr?.getAttribute("sz") ||
+                    String(defaultFontSzHundredths),
+                  10
+                ) || defaultFontSzHundredths;
 
-                lineText += isRedColor(hex) ? `[RED:${t}]` : t;
-                plainLine += t;
-                renderRuns.push({
-                  text: t,
-                  colorHex: hex ? `#${hex}` : "#111827",
-                  bold,
-                  fontSizePt: Math.max(9, Math.min(36, szAttr / 100)),
-                });
+              let curRaw = "";
+              let curFormatted = "";
+              let curSz = baseSz;
+              let curRuns: TextRunItem[] = [];
+
+              for (let ci = 0; ci < p.children.length; ci++) {
+                const child = p.children[ci];
+                const cTag = getLocalTag(child);
+
+                if (cTag === "r" || cTag === "fld") {
+                  const tNode = findDirectChild(child, "t");
+                  const t = tNode?.textContent || "";
+                  if (!t) continue;
+
+                  const rPr = findDirectChild(child, "rPr");
+                  const szAttr = rPr?.getAttribute("sz");
+                  if (szAttr) curSz = parseInt(szAttr, 10) || curSz;
+
+                  const solidFill = rPr ? findDirectChild(rPr, "solidFill") : null;
+                  const hex = extractColorHex(solidFill, themeMap);
+                  const bold = rPr?.getAttribute("b") === "1";
+
+                  curRaw += t;
+                  curFormatted += isRedColor(hex) ? `[RED:${t}]` : t;
+                  curRuns.push({
+                    text: t,
+                    colorHex: hex ? `#${hex}` : "#111827",
+                    bold,
+                    fontSizePt: Math.max(9, Math.min(36, curSz / 100)),
+                  });
+                } else if (cTag === "br") {
+                  // Shift+Enter 줄바꿈도 독립된 줄 슬롯으로 보존
+                  boxLines.push({
+                    raw: curRaw,
+                    formatted: curFormatted,
+                    szHundredths: curSz,
+                    algn,
+                    runs: curRuns,
+                  });
+                  curRaw = "";
+                  curFormatted = "";
+                  curRuns = [];
+                }
               }
-              if (plainLine.trim()) {
-                hasText = true;
-                plainLines.push(plainLine.trim());
-                fullText += plainLine.trim() + "\n";
-                const estY = y + (h / pCount) * pIdx;
-                const estH = h / pCount;
-                textItems.push({
-                  text: lineText.trim(),
-                  rawDigits: plainLine.trim(),
-                  x,
-                  y: estY,
-                  w,
-                  h: estH,
-                  cx: x + w / 2,
-                  cy: estY + estH / 2,
-                });
-                paragraphRenderItems.push({
-                  runs: renderRuns,
-                  x,
-                  y: estY,
-                  w,
-                  h: estH,
-                });
+
+              // 빈 줄(엔터)도 Y좌표 계산을 위해 반드시 슬롯에 포함
+              boxLines.push({
+                raw: curRaw,
+                formatted: curFormatted,
+                szHundredths: curSz,
+                algn,
+                runs: curRuns,
+              });
+            }
+
+            const vCount = Math.max(1, boxLines.length);
+            const innerH = Math.max(0, h - (tIns + bIns) * tf.scaleY);
+            const estLineH = innerH > 0 ? innerH / vCount : h / vCount;
+            const avgFontPt =
+              boxLines.reduce((acc, bl) => acc + bl.szHundredths / 100, 0) / vCount;
+            const natLineH = avgFontPt * 12700 * 1.212;
+            const actualLineH =
+              anchor === "t" && estLineH > natLineH * 1.35 ? natLineH : estLineH;
+
+            boxLines.forEach((bl, vIdx) => {
+              if (!bl.raw.trim()) return;
+              hasText = true;
+              plainLines.push(bl.raw.trim());
+              fullText += bl.raw.trim() + "\n";
+
+              const fontSizePt = bl.szHundredths / 100;
+              const rawWidthEmu = measureTextWidthEmu(bl.raw, fontSizePt);
+              const innerW = Math.max(0, w - (lIns + rIns) * tf.scaleX);
+
+              let startX = x + lIns * tf.scaleX;
+              if (bl.algn === "ctr") {
+                startX = x + lIns * tf.scaleX + Math.max(0, (innerW - rawWidthEmu) / 2);
+              } else if (bl.algn === "r") {
+                startX = x + w - rIns * tf.scaleX - rawWidthEmu;
               }
+
+              const lineTopY = y + tIns * tf.scaleY + actualLineH * vIdx;
+              const lineCenterY = lineTopY + actualLineH * 0.5;
+
+              visualLines.push({
+                raw: bl.raw,
+                formatted: bl.formatted,
+                x: startX,
+                y: lineTopY,
+                cy: lineCenterY,
+                fontSizePt,
+              });
+
+              paragraphRenderItems.push({
+                runs: bl.runs,
+                x: startX,
+                y: lineTopY,
+                w,
+                h: actualLineH,
+              });
             });
           }
 
@@ -603,27 +800,73 @@ export async function extractPptxScanResult(file: File): Promise<PptxScanResult>
               rawMatrix.length === 2 &&
               rawMatrix[0].length === 2 &&
               rawMatrix[1].length === 2 &&
-              rawMatrix.flat().some((c) => /^[1-8A-Ea-e\s]+$/.test(c)) &&
-              rawMatrix.flat().every((c) => c === "" || /^[1-8A-Ea-e\s]+$/.test(c));
+              rawMatrix.flat().some((c) => /^[1-8A-Ea-e\s^]+$/.test(c)) &&
+              rawMatrix.flat().every((c) => c === "" || /^[1-8A-Ea-e\s^]+$/.test(c));
 
-            if (is2x2ToothGrid) {
-              const fdiTeeth = convertQuadrantsToFDI(
-                rawMatrix[0][0],
-                rawMatrix[0][1],
-                rawMatrix[1][0],
-                rawMatrix[1][1]
-              );
-              tableBlocks.push({
-                y,
-                text: `[치식십자선(표) x=${Math.round(x / 10000)}, 중앙Y=${Math.round(y / 10000)}] 상악치아(UR+UL)=${JSON.stringify(fdiTeeth.upper)}, 하악치아(LR+LL)=${JSON.stringify(fdiTeeth.lower)}, 전체=${JSON.stringify(fdiTeeth.all)}`,
-              });
-            } else {
-              const tableLines = matrix.map((r) => `| ${r.join(" | ")} |`);
-              tableBlocks.push({
-                y,
-                text: `[TABLE y=${Math.round(y / 10000)}]\n${tableLines.join("\n")}`,
-              });
-            }
+              if (is2x2ToothGrid) {
+                const fdiTeeth = convertQuadrantTokensToFDI(
+                  extractTokensFromCellString(rawMatrix[0][0]),
+                  extractTokensFromCellString(rawMatrix[0][1]),
+                  extractTokensFromCellString(rawMatrix[1][0]),
+                  extractTokensFromCellString(rawMatrix[1][1])
+                );
+                tableBlocks.push({
+                  y,
+                  text: `[치식십자선(표) x=${Math.round(x / 10000)}, 중앙Y=${Math.round(y / 10000)}] 상악치아(UR+UL)=${JSON.stringify(fdiTeeth.upper)}, 하악치아(LR+LL)=${JSON.stringify(fdiTeeth.lower)}, 전체=${JSON.stringify(fdiTeeth.all)}`,
+                });
+              } else {
+                // ✨ AT 표일 경우: U행↔위쪽 OUT행, L행↔아래쪽 OUT행을 열(Column) 인덱스로 직접 1:1 매칭
+                const uRowIdx = rawMatrix.findIndex((r) => /^U$/i.test((r[0] || "").trim()));
+                const lRowIdx = rawMatrix.findIndex((r) => /^L$/i.test((r[0] || "").trim()));
+                let atDirectSummary = "";
+  
+                if (uRowIdx !== -1 && lRowIdx !== -1) {
+                  const upperOutIdx =
+                    uRowIdx > 0 && /^(OUT|제거|삭제)$/i.test((rawMatrix[uRowIdx - 1][0] || "").trim())
+                      ? uRowIdx - 1
+                      : -1;
+                  const lowerOutIdx =
+                    lRowIdx + 1 < rawMatrix.length &&
+                    /^(OUT|제거|삭제)$/i.test((rawMatrix[lRowIdx + 1][0] || "").trim())
+                      ? lRowIdx + 1
+                      : -1;
+  
+                  const redTeeth: string[] = [];
+                  const outDetails: string[] = [];
+  
+                  const scanArchRow = (toothRow: number, outRow: number) => {
+                    const cells = renderCells[toothRow] || [];
+                    for (let c = 1; c < cells.length; c++) {
+                      const toothCell = cells[c];
+                      const toothNum = (toothCell?.text || "").trim();
+                      if (!toothNum || !toothCell?.isRed) continue;
+  
+                      redTeeth.push(toothNum);
+                      if (outRow !== -1 && rawMatrix[outRow]?.[c]) {
+                        const outVal = rawMatrix[outRow][c].trim();
+                        if (outVal) {
+                          outDetails.push(`${toothNum}번 OUT="${outVal}"`);
+                        }
+                      }
+                    }
+                  };
+  
+                  scanArchRow(uRowIdx, upperOutIdx);
+                  scanArchRow(lRowIdx, lowerOutIdx);
+  
+                  if (redTeeth.length > 0) {
+                    atDirectSummary = `\n[AT표 열매칭 확정] 빨간색 부착치아=${JSON.stringify(redTeeth)}${
+                      outDetails.length > 0 ? `, 치아별 OUT행 기록=[${outDetails.join(", ")}]` : ""
+                    }`;
+                  }
+                }
+  
+                const tableLines = matrix.map((r) => `| ${r.join(" | ")} |`);
+                tableBlocks.push({
+                  y,
+                  text: `[TABLE y=${Math.round(y / 10000)}]\n${tableLines.join("\n")}${atDirectSummary}`,
+                });
+              }            
           }
         }
       }
@@ -641,17 +884,24 @@ export async function extractPptxScanResult(file: File): Promise<PptxScanResult>
       /아래\s*[1-4]\s*:/.test(fullText);
     if (isInstructionGuide) continue;
 
-// 1. 리파인먼트 / RESETUP 제목 줄 감지
+    // 1. 리파인먼트 / RESETUP / Retreatment 새 구간 감지
     const resetupLine = plainLines.find((l) =>
-      /^(\*+\s*)?(RESETUP|Re-setup|리셋업)(\s*(의뢰|요청))?\s*([_:\-\s]+\d{4,8}|\s*$)/i.test(l)
+      /^(\*+\s*)?(RESETUP|Re-setup|리셋업|Retreatment|리트릿먼트)(\s*(의뢰|요청))?\s*([_:\-\s]+\d{4,8}|[_:\-]\s*|\s*$)/i.test(l)
     );
     const refineLine = plainLines.find((l) =>
       /^(\*+\s*)?(\d+\s*차\s*)?(리파인먼트|리파인|Refinement)(\s*(의뢰|요청))?\s*([_:\-\s]+\d{4,8}|[_:\-]\s*|\s*$)/i.test(l)
     );
 
-    // ✨ 날짜가 중간에 끼어 있어도(**셋업 작업 노트_261223_수정) 완벽히 수정 헤더로 감지
+    // 2. '**셋업에 대해서' 슬라이드는 완전히 무시 (수정 차수 트리거나 분석 대상에서 제외)
+    const isAboutSetupSlide = plainLines.some((l) => /^\*+\s*셋업에\s*대해서/i.test(l));
+    if (isAboutSetupSlide) {
+      currentBucket.endSlide = slideNum;
+      continue;
+    }
+
+    // 오직 '**셋업 작업 노트'의 수정 헤더만 수정 차수 판정에 사용
     const revisionHeaderLine = plainLines.find((l) =>
-      /^\*+\s*셋업\s*(작업\s*노트|에\s*대해서)[^\n\r]*수정/i.test(l)
+      /^\*+\s*셋업\s*작업\s*노트[^\n\r]*수정/i.test(l)
     );
 
     const isNewSetupAfterShellClose =
@@ -660,7 +910,7 @@ export async function extractPptxScanResult(file: File): Promise<PptxScanResult>
       !revisionHeaderLine &&
       currentBucket.hasClosedCycle &&
       currentBucket.slides.length > 0 &&
-      plainLines.some((l) => /^\*+\s*셋업\s*(작업\s*노트|에\s*대해서)/i.test(l));
+      plainLines.some((l) => /^\*+\s*셋업\s*작업\s*노트/i.test(l));
 
     if (resetupLine || refineLine || isNewSetupAfterShellClose) {
       const targetHeader = resetupLine || refineLine || "";
@@ -683,6 +933,8 @@ export async function extractPptxScanResult(file: File): Promise<PptxScanResult>
       buckets.push(currentBucket);
       inRevisionZone = false;
       revisionVersionCounter = 0;
+      currentRevisionTag = "";
+      hasClosedCurrentRevNotes = false;
       currentStageContext = 1;
     }
 
@@ -693,25 +945,37 @@ export async function extractPptxScanResult(file: File): Promise<PptxScanResult>
       currentBucket.hasClosedCycle = true;
     }
 
-    // ✨ 수정 요청 시작점 감지 ('셋업에 대해서_..._수정' 이 먼저 나오고 다음 장에 '셋업 작업 노트_..._수정'이 연속으로 나와도 같은 수정 차수로 묶음)
+    const isConfirmNoteSlide =
+      fullText.includes("확인 노트") || /confirm\s*note/i.test(fullText);
+    const isPostSetupMetricSlide =
+      fullText.includes("치아 이동량") ||
+      fullText.includes("총이동량") ||
+      fullText.includes("Bumping양") ||
+      /Setup and Staging timeline/i.test(fullText) ||
+      fullText.includes("스테이징 타임라인");
+
+    // 수정 작업 노트 세트 뒤에 이동량/타임라인/확인 노트가 나오면 현재 수정 노트 세트를 닫음
+    if (inRevisionZone && (isConfirmNoteSlide || isPostSetupMetricSlide)) {
+      hasClosedCurrentRevNotes = true;
+    }
+
+    // 수정본 세트 묶기: 연속된 같은 수정 세트의 [본문 + AT] 슬라이드는 동일한 revisionVersion 유지
     if (revisionHeaderLine) {
-      const isAboutSetupLine = /^\*+\s*셋업에\s*대해서/i.test(revisionHeaderLine);
-      const isWorkNoteLine = /^\*+\s*셋업\s*작업\s*노트/i.test(revisionHeaderLine);
+      const rawSuffix = revisionHeaderLine.replace(/^\*+\s*셋업\s*작업\s*노트/i, "");
+      const normalizedTag = rawSuffix.replace(/[\s_-]+/g, "").toLowerCase();
 
       if (!inRevisionZone) {
         inRevisionZone = true;
+        revisionVersionCounter = 1;
+        currentRevisionTag = normalizedTag;
+        hasClosedCurrentRevNotes = false;
+      } else if (
+        hasClosedCurrentRevNotes ||
+        (normalizedTag && currentRevisionTag && normalizedTag !== currentRevisionTag)
+      ) {
         revisionVersionCounter += 1;
-      } else if (isAboutSetupLine) {
-        // 이미 1차 수정이 끝난 뒤 또 새로운 '**셋업에 대해서_수정'이 등장한 경우 (2차 수정)
-        revisionVersionCounter += 1;
-      } else if (isWorkNoteLine) {
-        // '**셋업에 대해서_수정' 없이 바로 '**셋업 작업 노트_수정'으로 재수정이 들어온 경우 체크
-        const alreadyHasSlideInCurrentRev = currentBucket.slides.some(
-          (s) => s.revisionVersion === revisionVersionCounter
-        );
-        if (alreadyHasSlideInCurrentRev) {
-          revisionVersionCounter += 1;
-        }
+        currentRevisionTag = normalizedTag || currentRevisionTag;
+        hasClosedCurrentRevNotes = false;
       }
 
       const revDate =
@@ -721,7 +985,7 @@ export async function extractPptxScanResult(file: File): Promise<PptxScanResult>
     }
 
     if (!currentBucket.dateStr) {
-      const noteHeaderLine = plainLines.find((l) => /^\*+\s*셋업\s*(작업\s*노트|에\s*대해서)/i.test(l));
+      const noteHeaderLine = plainLines.find((l) => /^\*+\s*셋업\s*작업\s*노트/i.test(l));
       const noteDate = noteHeaderLine?.match(/(\d{6})/)?.[1];
       if (noteDate) currentBucket.dateStr = noteDate;
     }
@@ -744,102 +1008,226 @@ export async function extractPptxScanResult(file: File): Promise<PptxScanResult>
       }
     }
 
-    // 십자선(┼) 사분면 계산
+    // 3. 십자선(┼) 도형 병합 및 글자 단위 실제 좌표 사분면 매칭
     const hLines = lineItems.filter((l) => l.isHorizontal);
     const vLines = lineItems.filter((l) => l.isVertical);
-    const consumedTextIndices = new Set<number>();
-    const crossBlocks: { y: number; text: string }[] = [];
+    const crosses: CrossCandidate[] = [];
 
     for (const hl of hLines) {
       const hY = hl.y + hl.h / 2;
       const hLeft = hl.x;
       const hRight = hl.x + hl.w;
 
-      const matchingV = vLines.find((vl) => {
+      // 세로선이 상/하 반쪽 2개로 쪼개진 그룹 도형도 모두 찾아 하나의 십자선으로 통합
+      const matchingVs = vLines.filter((vl) => {
         const vX = vl.x + vl.w / 2;
-        return vX >= hLeft - 60000 && vX <= hRight + 60000 && hY >= vl.y - 60000 && hY <= vl.y + vl.h + 60000;
+        return (
+          vX >= hLeft - 80000 &&
+          vX <= hRight + 80000 &&
+          hY >= vl.y - 80000 &&
+          hY <= vl.y + vl.h + 80000
+        );
       });
-      if (!matchingV) continue;
+      if (matchingVs.length === 0) continue;
 
-      const crossX = matchingV.x + matchingV.w / 2;
+      const crossX =
+        matchingVs.reduce((sum, vl) => sum + (vl.x + vl.w / 2), 0) / matchingVs.length;
       const crossY = hY;
-      const boundLeft = Math.min(hLeft, crossX - 650000) - 150000;
-      const boundRight = Math.max(hRight, crossX + 650000) + 150000;
-      const boundTop = Math.min(matchingV.y, crossY - 400000) - 100000;
-      const boundBottom = Math.max(matchingV.y + matchingV.h, crossY + 400000) + 100000;
+      const vTop = Math.min(...matchingVs.map((vl) => vl.y));
+      const vBottom = Math.max(...matchingVs.map((vl) => vl.y + vl.h));
 
-      let ur = "", ul = "", lr = "", ll = "";
-      const inlineNotes: string[] = [];
-
-      textItems.forEach((ti, idx) => {
-        if (ti.cx < boundLeft || ti.cx > boundRight || ti.cy < boundTop || ti.cy > boundBottom) return;
-
-        const isPureDigits = /^[1-8A-Ea-e\s,|]+$/.test(ti.rawDigits);
-        const inlineMatch = !isPureDigits ? ti.rawDigits.match(/^([1-8A-Ea-e\s]+)\(([^)]+)\)$/) : null;
-
-        if (!isPureDigits && !inlineMatch) return;
-
-        consumedTextIndices.add(idx);
-        const digitPart = inlineMatch ? inlineMatch[1].trim() : ti.rawDigits;
-
-        const spansAcrossVertical = ti.x < crossX - 20000 && ti.x + ti.w > crossX + 20000;
-        if (spansAcrossVertical && /\s+|\|/.test(digitPart.trim()) && !inlineMatch) {
-          const parts = digitPart.trim().split(/\s*\|\s*|\s{2,}|\s+/);
-          if (parts.length === 2) {
-            if (ti.cy <= crossY) {
-              ur += " " + parts[0];
-              ul += " " + parts[1];
-            } else {
-              lr += " " + parts[0];
-              ll += " " + parts[1];
-            }
-            return;
-          }
-        }
-
-        let quadPrefix = 1;
-        if (ti.cy <= crossY) {
-          if (ti.cx <= crossX) {
-            ur += " " + digitPart;
-            quadPrefix = 1;
-          } else {
-            ul += " " + digitPart;
-            quadPrefix = 2;
-          }
-        } else {
-          if (ti.cx <= crossX) {
-            lr += " " + digitPart;
-            quadPrefix = 4;
-          } else {
-            ll += " " + digitPart;
-            quadPrefix = 3;
-          }
-        }
-
-        if (inlineMatch) {
-          const fdiList = (digitPart.match(/[1-8]/g) || []).map((d) => `${quadPrefix}${d}`);
-          inlineNotes.push(`${fdiList.join(",")}번 치아 괄호메모=(${inlineMatch[2].trim()})`);
-        }
-      });
-
-      const fdiInfo = convertQuadrantsToFDI(ur.trim(), ul.trim(), lr.trim(), ll.trim());
-      if (fdiInfo.all.length > 0) {
-        const extraInline = inlineNotes.length > 0 ? ` | 인라인조건: [${inlineNotes.join(" / ")}]` : "";
-        crossBlocks.push({
-          y: crossY,
-          text: `[치식십자선 x=${Math.round(crossX / 10000)}, 중앙Y=${Math.round(crossY / 10000)}] 상악치아(UR+UL)=${JSON.stringify(fdiInfo.upper)}, 하악치아(LR+LL)=${JSON.stringify(fdiInfo.lower)}, 전체=${JSON.stringify(fdiInfo.all)} (상악줄Y≈${Math.round((crossY - 100000) / 10000)}, 중앙Y=${Math.round(crossY / 10000)}, 하악줄Y≈${Math.round((crossY + 100000) / 10000)})${extraInline}`,
+      const isDuplicateCross = crosses.some(
+        (c) => Math.abs(c.cx - crossX) < 50000 && Math.abs(c.cy - crossY) < 50000
+      );
+      if (!isDuplicateCross) {
+        crosses.push({
+          cx: crossX,
+          cy: crossY,
+          left: hLeft,
+          right: hRight,
+          top: vTop,
+          bottom: vBottom,
+          ur: [],
+          ul: [],
+          lr: [],
+          ll: [],
+          inlineNotes: [],
+          upperYs: [],
+          lowerYs: [],
         });
       }
     }
 
-    const combinedBlocks: { y: number; text: string }[] = [...tableBlocks, ...crossBlocks];
-    textItems.forEach((ti, idx) => {
-      if (consumedTextIndices.has(idx)) return;
-      combinedBlocks.push({
-        y: ti.y,
-        text: `[TEXT x=${Math.round(ti.x / 10000)}, y=${Math.round(ti.cy / 10000)}] ${ti.text}`,
-      });
-    });
+    const remainingTextBlocks: { y: number; text: string }[] = [];
+
+    for (const vl of visualLines) {
+      const s = vl.raw;
+      const isHeaderOrStageLine = /^\s*(\*+|Stage\s*\d|\d+\.\s*Stage)/i.test(s);
+
+      if (isHeaderOrStageLine || crosses.length === 0) {
+        remainingTextBlocks.push({
+          y: vl.y,
+          text: `[TEXT x=${Math.round(vl.x / 10000)}, y=${Math.round(vl.cy / 10000)}] ${vl.formatted.trim()}`,
+        });
+        continue;
+      }
+
+      const consumedSpans: [number, number][] = [];
+      const tokenRegex = /([1-8A-Ea-e](?:\s*\^\s*[1-8A-Ea-e])?)(?:\(([^)]+)\))?/g;
+      let match: RegExpExecArray | null;
+
+      while ((match = tokenRegex.exec(s)) !== null) {
+        const fullMatchStr = match[0];
+        const digitPart = match[1];
+        const inlineParen = match[2];
+        const startIdx = match.index;
+        const endIdx = startIdx + fullMatchStr.length;
+
+        const prevChar = startIdx > 0 ? s[startIdx - 1] : "";
+        const nextChar = endIdx < s.length ? s[endIdx] : "";
+
+        // 소수점(0.2), 분수(1/4), 스텝 범위(1:1~1:끝, 10-16), 치번 해시(#35) 등 제외
+        if (prevChar && /[0-9A-Za-z가-힣./:~#^-]/.test(prevChar)) continue;
+        if (nextChar && /[0-9A-Za-z가-힣./:%~^-]/.test(nextChar)) continue;
+
+        const before = s.slice(0, startIdx);
+        const after = s.slice(endIdx);
+
+        if (/[:~-]\s*$/.test(before)) continue;
+        if (/^\s*(단계|스텝|step|회|도|급|차|개월|주|일|번|인치|온스|mm)/i.test(after)) continue;
+
+        const tokStartX = vl.x + measureTextWidthEmu(before, vl.fontSizePt);
+        const tokWidth = measureTextWidthEmu(digitPart, vl.fontSizePt);
+        const tokCx = tokStartX + tokWidth / 2;
+        const tokCy = vl.cy;
+
+        // 현재 토큰이 속한 가장 가까운 십자선 찾기
+        let bestCross: CrossCandidate | null = null;
+        let bestDist = Infinity;
+
+        for (const c of crosses) {
+          const padX = 220000;
+          const maxVertDist = 320000;
+          if (
+            tokCx >= c.left - padX &&
+            tokCx <= c.right + padX &&
+            Math.abs(tokCy - c.cy) <= maxVertDist
+          ) {
+            const outX = Math.max(0, c.left - tokCx, tokCx - c.right);
+            const dist = Math.abs(tokCy - c.cy) * 2 + outX;
+            if (dist < bestDist) {
+              bestDist = dist;
+              bestCross = c;
+            }
+          }
+        }
+
+        if (!bestCross) continue;
+
+        const resolvedDigit = resolveSingleToothChar(digitPart);
+        let quadPrefix = 1;
+
+        if (tokCy <= bestCross.cy) {
+          bestCross.upperYs.push(tokCy);
+          if (tokCx <= bestCross.cx) {
+            bestCross.ur.push(resolvedDigit);
+            quadPrefix = 1;
+          } else {
+            bestCross.ul.push(resolvedDigit);
+            quadPrefix = 2;
+          }
+        } else {
+          bestCross.lowerYs.push(tokCy);
+          if (tokCx <= bestCross.cx) {
+            bestCross.lr.push(resolvedDigit);
+            quadPrefix = 4;
+          } else {
+            bestCross.ll.push(resolvedDigit);
+            quadPrefix = 3;
+          }
+        }
+
+        if (inlineParen) {
+          bestCross.inlineNotes.push(
+            `${quadPrefix}${resolvedDigit}번 치아 괄호메모=(${inlineParen.trim()})`
+          );
+        }
+
+        consumedSpans.push([startIdx, endIdx]);
+      }
+
+      if (consumedSpans.length === 0) {
+        remainingTextBlocks.push({
+          y: vl.y,
+          text: `[TEXT x=${Math.round(vl.x / 10000)}, y=${Math.round(vl.cy / 10000)}] ${vl.formatted.trim()}`,
+        });
+      } else {
+        // 같은 십자선 안의 연속된 치식 숫자 구간들을 병합하고, 나머지 텍스트(명칭, 단계 메모 등)만 실제 X, Y 좌표로 보존
+        const mergedSpans: [number, number][] = [[consumedSpans[0][0], consumedSpans[0][1]]];
+        for (let k = 1; k < consumedSpans.length; k++) {
+          const prevSpan = mergedSpans[mergedSpans.length - 1];
+          const curSpan = consumedSpans[k];
+          const gapStr = s.slice(prevSpan[1], curSpan[0]);
+          if (/^[\s,|]*$/.test(gapStr)) {
+            prevSpan[1] = curSpan[1];
+          } else {
+            mergedSpans.push([curSpan[0], curSpan[1]]);
+          }
+        }
+
+        let cursor = 0;
+        for (const [st, en] of mergedSpans) {
+          const seg = s.slice(cursor, st);
+          if (seg.trim()) {
+            const leadingWsLen = seg.length - seg.trimStart().length;
+            const segX = vl.x + measureTextWidthEmu(s.slice(0, cursor + leadingWsLen), vl.fontSizePt);
+            remainingTextBlocks.push({
+              y: vl.y,
+              text: `[TEXT x=${Math.round(segX / 10000)}, y=${Math.round(vl.cy / 10000)}] ${seg.trim()}`,
+            });
+          }
+          cursor = en;
+        }
+
+        const tail = s.slice(cursor);
+        if (tail.trim()) {
+          const leadingWsLen = tail.length - tail.trimStart().length;
+          const segX = vl.x + measureTextWidthEmu(s.slice(0, cursor + leadingWsLen), vl.fontSizePt);
+          remainingTextBlocks.push({
+            y: vl.y,
+            text: `[TEXT x=${Math.round(segX / 10000)}, y=${Math.round(vl.cy / 10000)}] ${tail.trim()}`,
+          });
+        }
+      }
+    }
+
+    const crossBlocks: { y: number; text: string }[] = [];
+    for (const c of crosses) {
+      const fdiInfo = convertQuadrantTokensToFDI(c.ur, c.ul, c.lr, c.ll);
+      if (fdiInfo.all.length > 0) {
+        const upperLineY =
+          c.upperYs.length > 0
+            ? Math.round(c.upperYs.reduce((a, b) => a + b, 0) / c.upperYs.length / 10000)
+            : Math.round((c.cy - 130000) / 10000);
+        const lowerLineY =
+          c.lowerYs.length > 0
+            ? Math.round(c.lowerYs.reduce((a, b) => a + b, 0) / c.lowerYs.length / 10000)
+            : Math.round((c.cy + 130000) / 10000);
+        const extraInline =
+          c.inlineNotes.length > 0 ? ` | 인라인조건: [${c.inlineNotes.join(" / ")}]` : "";
+
+        crossBlocks.push({
+          y: c.cy,
+          text: `[치식십자선 x=${Math.round(c.cx / 10000)}, 중앙Y=${Math.round(c.cy / 10000)}] 상악치아(UR+UL)=${JSON.stringify(fdiInfo.upper)}, 하악치아(LR+LL)=${JSON.stringify(fdiInfo.lower)}, 전체=${JSON.stringify(fdiInfo.all)} (상악줄Y≈${upperLineY}, 중앙Y=${Math.round(c.cy / 10000)}, 하악줄Y≈${lowerLineY})${extraInline}`,
+        });
+      }
+    }
+
+    const combinedBlocks: { y: number; text: string }[] = [
+      ...tableBlocks,
+      ...crossBlocks,
+      ...remainingTextBlocks,
+    ];
     combinedBlocks.sort((a, b) => a.y - b.y);
     const annotatedElements = combinedBlocks.map((b) => b.text);
 
@@ -852,9 +1240,10 @@ export async function extractPptxScanResult(file: File): Promise<PptxScanResult>
       fullText.includes("치아 이동량") ||
       fullText.includes("총이동량") ||
       fullText.includes("Bumping양") ||
-      fullText.includes("확인 노트") ||
+      isConfirmNoteSlide ||
       /occlusal/i.test(fullText);
-    const isIPRSlide = /\bIPR\b/i.test(fullText) && !fullText.includes("뒷장에") && !fullText.includes("없음");
+    const isIPRSlide =
+      /\bIPR\b/i.test(fullText) && !fullText.includes("뒷장에") && !fullText.includes("없음");
 
     const isTimelineSlide =
       /Setup and Staging timeline/i.test(fullText) ||
@@ -868,7 +1257,7 @@ export async function extractPptxScanResult(file: File): Promise<PptxScanResult>
       !isTimelineSlide &&
       (fullText.includes("셋업 작업 노트") || /\bAT\b/.test(fullText));
 
-    // ✨ Work Summary 1번 슬라이드에는 오직 '쉘 작업 노트'만 렌더링! (없으면 아예 비워둠)
+    // Work Summary 1번 슬라이드용 '쉘 작업 노트' 전체 이미지 렌더링 (데이터 파싱에는 넣지 않음)
     if (isShellSummary) {
       const picDataMap: Record<string, string> = {};
       for (const pic of picItems) {
@@ -959,7 +1348,12 @@ export async function extractPptxScanResult(file: File): Promise<PptxScanResult>
       };
       currentBucket.timelineImages.push(tl);
       allTimelineSlides.push(tl);
-    } else if (!isShellSummary && !isScanOrMovementTable && !isVisualComparisonSlide && compositedImages.length > 0) {
+    } else if (
+      !isShellSummary &&
+      !isScanOrMovementTable &&
+      !isVisualComparisonSlide &&
+      compositedImages.length > 0
+    ) {
       for (const imgUrl of compositedImages) {
         const score = await detectTimelineGraphScore(imgUrl);
         if (score > 0) {
@@ -980,12 +1374,12 @@ export async function extractPptxScanResult(file: File): Promise<PptxScanResult>
   const episodes: PptxEpisode[] = [];
   let refineCounter = 0;
 
-buckets.forEach((b, idx) => {
+  buckets.forEach((b, idx) => {
     if (b.slides.length === 0 && b.timelineImages.length === 0 && b.summarySlides.length === 0) return;
 
     if (b.kind !== "initial") refineCounter++;
 
-    // ✨ 수정본이 여러 번 들어와도 가장 마지막(최신) 수정본 차수(maxRev)의 슬라이드만 추출!
+    // 가장 마지막(최신) 수정 차수 세트의 슬라이드들만 통째로 사용 (이전 차수의 삭제된 부가력 잔존 방지)
     const maxSlideRev = b.slides.reduce((max, s) => Math.max(max, s.revisionVersion || 0), 0);
     const hasActualRevisionNote = maxSlideRev > 0;
     const effectiveSlides = hasActualRevisionNote
@@ -998,12 +1392,11 @@ buckets.forEach((b, idx) => {
         ? b.timelineImages.filter((t) => t.revisionVersion === maxTimelineRev)
         : b.timelineImages;
 
-    // ✨ 오직 '쉘 작업 노트'만 1번 슬라이드 후보로 제공 (여러 장이면 가장 뒤쪽 최신 장을 맨 앞으로)
     const orderedSummaries = b.summarySlides
       .filter((s) => s.kind === "shell")
       .slice()
       .reverse();
-      
+
     const stageSet = new Set<number>();
     effectiveSlides.forEach((s) => {
       if (s.stageNum) stageSet.add(s.stageNum);
@@ -1021,9 +1414,7 @@ buckets.forEach((b, idx) => {
     }
 
     const prefixLabel =
-      b.kind === "initial"
-        ? "초진 셋업"
-        : `${refineCounter}차 ${b.headerLabel}`;
+      b.kind === "initial" ? "초진 셋업" : `${refineCounter}차 ${b.headerLabel}`;
 
     episodes.push({
       id: `ep-${idx}-${b.startSlide}`,
@@ -1050,7 +1441,6 @@ buckets.forEach((b, idx) => {
   };
 }
 
-// ✨ 슬라이드 한 장 전체(배경 + 사진 + 도형 + 표 + 텍스트)를 고해상도 이미지로 렌더링하는 함수
 async function renderFullSlideImage(
   slideW: number,
   slideH: number,
@@ -1074,7 +1464,6 @@ async function renderFullSlideImage(
   ctx.fillStyle = "#FFFFFF";
   ctx.fillRect(0, 0, targetW, targetH);
 
-  // 1. 슬라이드 내 모든 이미지 그리기
   for (const pic of pics) {
     const src = picDataMap[pic.embedId];
     if (!src) continue;
@@ -1093,7 +1482,6 @@ async function renderFullSlideImage(
     });
   }
 
-  // 2. 도형 및 십자선(┼) 그리기
   for (const shape of shapes) {
     const rx = shape.x * scaleX;
     const ry = shape.y * scaleY;
@@ -1132,7 +1520,6 @@ async function renderFullSlideImage(
     ctx.restore();
   }
 
-  // 3. 표(Table) 그리기
   for (const tbl of tables) {
     const rowCount = tbl.cells.length;
     if (rowCount === 0) continue;
@@ -1168,7 +1555,6 @@ async function renderFullSlideImage(
     }
   }
 
-  // 4. 텍스트 문단 그리기
   ctx.textAlign = "left";
   ctx.textBaseline = "top";
   const ptToPx = (targetW / 960) * 1.33;
@@ -1185,21 +1571,6 @@ async function renderFullSlideImage(
   }
 
   return canvas.toDataURL("image/jpeg", 0.88);
-}
-
-function convertQuadrantsToFDI(ur: string, ul: string, lr: string, ll: string) {
-  const mapDigits = (str: string, prefixNum: number, deciduousPrefix: number): string[] => {
-    const tokens = str.match(/[1-8A-Ea-e]/g) || [];
-    return tokens.map((ch) => {
-      if (/[1-8]/.test(ch)) return `${prefixNum}${ch}`;
-      const idx = ch.toUpperCase().charCodeAt(0) - 64;
-      return `${deciduousPrefix}${idx}`;
-    });
-  };
-
-  const upper = [...mapDigits(ur, 1, 5), ...mapDigits(ul, 2, 6)];
-  const lower = [...mapDigits(lr, 4, 8), ...mapDigits(ll, 3, 7)];
-  return { upper, lower, all: [...upper, ...lower] };
 }
 
 async function detectTimelineGraphScore(dataUrl: string): Promise<number> {
