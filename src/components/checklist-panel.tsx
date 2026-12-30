@@ -16,6 +16,7 @@ import {
 import { cn } from "@/lib/utils";
 import { ToothGrid } from "@/components/tooth-grid";
 import { storage } from "@/lib/firebase";
+import { extractPptxScanResult, PptxEpisode, PptxScanResult } from "@/lib/pptx-extractor";
 import { ref, getDownloadURL, uploadBytes } from "firebase/storage";
 import dynamic from 'next/dynamic';
 const RecordsSheet = dynamic(() => import('./records-sheet'), { ssr: false });
@@ -1416,13 +1417,31 @@ const [importModalConfig, setImportModalConfig] = useState<{
     isOpen: boolean;
     pendingRules: any[];
     timelineImages: string[];
-    selectedRuleImages: Record<number, string>; // ruleIndex -> 선택된 이미지(Base64)
+    summarySlideImages: { label: string; url: string }[];
+    selectedRuleImages: Record<number, string>;
     selectedTimelineImage: string | null;
+    selectedSummarySlideImage: string | null;
+    fromPptxPicker: boolean;
+    slideRangeLabel: string; // ✨ 선택한 구간의 슬라이드 페이지 범위 및 장수 표시용
     isUploading: boolean;
     addedCount: number;
     skippedCount: number;
-    defaultStartStep: number; // ✨ NEW: 신규 환자(0) 여부 추적용
-}>({ isOpen: false, pendingRules: [], timelineImages: [], selectedRuleImages: {}, selectedTimelineImage: null, isUploading: false, addedCount: 0, skippedCount: 0, defaultStartStep: 1 });
+    defaultStartStep: number;
+}>({
+    isOpen: false,
+    pendingRules: [],
+    timelineImages: [],
+    summarySlideImages: [],
+    selectedRuleImages: {},
+    selectedTimelineImage: null,
+    selectedSummarySlideImage: null,
+    fromPptxPicker: false,
+    slideRangeLabel: "",
+    isUploading: false,
+    addedCount: 0,
+    skippedCount: 0,
+    defaultStartStep: 1,
+});
 
 // ✨ NEW: 체크리스트 그리드 드래그(페인팅) & 되돌아가기(Backtrack) 상태 관리용 Ref
 const gridDragRef = useRef<{ 
@@ -2562,80 +2581,107 @@ const handleSaveAsGraph = async () => {
 
   const toggleTooth = (t: string) => setSelectedTeeth(prev => prev.includes(t) ? prev.filter(x => x !== t) : [...prev, t]);
   
-  const handleImportData = async () => {
-    if (!store) return;
-    try {
-        const clipboardText = await navigator.clipboard.readText();
-        const parsedData = JSON.parse(clipboardText);
+  const pptxInputRef = useRef<HTMLInputElement>(null);
+  const [isPptxParsing, setIsPptxParsing] = useState(false);
+  const [isPptxDragOver, setIsPptxDragOver] = useState(false);
 
-        if (!Array.isArray(parsedData) || parsedData.length === 0) {
-            alert("유효한 임포트 데이터가 아닙니다.");
-            return;
+  const [episodePicker, setEpisodePicker] = useState<{
+      isOpen: boolean;
+      mode: "auto" | "range";
+      scanResult: PptxScanResult | null;
+      selectedEpisodeId: string;
+      selectedStage: number | "ALL";
+      rangeStart: number;
+      rangeEnd: number;
+      isNewSetup: boolean;
+  }>({
+      isOpen: false,
+      mode: "auto",
+      scanResult: null,
+      selectedEpisodeId: "",
+      selectedStage: "ALL",
+      rangeStart: 1,
+      rangeEnd: 100,
+      isNewSetup: false,
+  });
+
+  const processParsedImportData = (
+    parsedData: any[],
+    autoNewSetup?: boolean,
+    extraOptions?: {
+        summarySlides?: { label: string; url: string }[];
+        fromPptxPicker?: boolean;
+        slideRangeLabel?: string;
+    }
+  ) => {
+    if (!Array.isArray(parsedData)) {
+        alert("유효한 임포트 데이터가 아닙니다.");
+        return;
+    }
+
+    const isNewSetup =
+        autoNewSetup !== undefined
+            ? autoNewSetup
+            : confirm("이 데이터는 '신규 셋업' 입니까?\n\n[확인]을 누르면 0단계(PRE)부터 시작합니다.\n[취소]를 누르면 1단계부터 시작합니다.");
+    const defaultStartStep = isNewSetup ? 0 : 1;
+
+    let addedCount = 0;
+    let skippedCount = 0;
+    const pendingRules: any[] = [];
+    let timelineImages: string[] = [];
+    const summarySlideImages = extraOptions?.summarySlides || [];
+
+    const typeMapping: Record<string, string> = {
+        "ABP": "Bite Ramp", "BC": "BC", "BOT": "BC", "BC/BOT": "BC", "BC/MTA": "BC", "BOS": "BOS",
+        "Class 1 elastic": "X", "Class 2 elastic": "X", "Class 3 elastic": "X",
+        "MFT": "X", "Mini implant": "X", "ML elastic": "X",
+        "MTA": "BC", "PBB": "Bite Ramp", "Power chain": "BC",
+        "Power ridge": "Power ridge", "Power ridge Couple": "Power ridge",
+        "Vertical ridge": "Vertical ridge", "Vertical ridge Couple": "Vertical ridge"
+    };
+
+    for (const item of parsedData) {
+        if (item.category === "Timeline" && item.images && item.images.length > 0) {
+            timelineImages = [...timelineImages, ...item.images];
+            continue;
         }
 
-        const isNewSetup = confirm("이 데이터는 '신규 셋업' 입니까?\n\n[확인]을 누르면 0단계(PRE)부터 시작합니다.\n[취소]를 누르면 1단계부터 시작합니다.");
-        const defaultStartStep = isNewSetup ? 0 : 1;
+        if (item.category === "부가력") {
+            const rawType = item.type || "";
+            const mappedType = typeMapping[rawType] !== undefined ? typeMapping[rawType] : rawType;
+            if (mappedType === "X") { skippedCount++; continue; }
 
-        let addedCount = 0;
-        let skippedCount = 0;
-        const pendingRules: any[] = [];
-        let timelineImages: string[] = [];
+            const finalType = mappedType || "기타";
+            const extractedImages = item.images || [];
+            const allTeeth = item.teeth && item.teeth.length > 0 ? item.teeth.map(Number) : [0];
 
-        const typeMapping: Record<string, string> = {
-            "ABP": "Bite Ramp", "BC": "BC", "BOS": "BOS",
-            "Class 1 elastic": "X", "Class 2 elastic": "X", "Class 3 elastic": "X",
-            "MFT": "X", "Mini implant": "X", "ML elastic": "X",
-            "MTA": "BC", "PBB": "Bite Ramp", "Power chain": "BC",
-            "Power ridge": "Power ridge", "Power ridge Couple": "Power ridge",
-            "Vertical ridge": "Vertical ridge", "Vertical ridge Couple": "Vertical ridge"
-        };
+            const upperTeeth = allTeeth.filter((t: number) => t === 0 || (t >= 10 && t < 30) || (t >= 50 && t < 70));
+            const lowerTeeth = allTeeth.filter((t: number) => t === 0 || (t >= 30 && t < 50) || (t >= 70 && t < 90));
 
-        for (const item of parsedData) {
-            if (item.category === "Timeline" && item.images && item.images.length > 0) {
-                timelineImages = [...timelineImages, ...item.images];
-                continue;
+            const processMemo = (memoStr: string, targetTeeth: number[]) => {
+                if (targetTeeth.length === 0 || !memoStr) return;
+                let start = defaultStartStep; let end = totalSteps; let extractedNote = "";
+                const match = memoStr.match(/\(?(\d+)(?:단계|段階)?\s*[-~–—―]\s*(끝|終了|End|\d+)(?:단계|段階)?\)?(?:\s*:\s*(.*))?$/i);
+                if (match) {        
+                    start = parseInt(match[1], 10); 
+                    end = ["끝", "終了", "end"].includes(match[2].toLowerCase()) ? totalSteps : parseInt(match[2], 10); 
+                    extractedNote = (match[3] || "").trim();
+                } else { extractedNote = memoStr.trim(); }
+                                    
+                if (isNewSetup && start === 1 && ["BOS", "BC", "Bite Ramp"].includes(finalType)) { start = 0; }
+                
+                pendingRules.push({ type: finalType, startStep: start, endStep: end, note: extractedNote, teeth: targetTeeth, isActive: true, isIsolated: false, availableImages: extractedImages });
+                addedCount++;
+            };
+
+            if (item.memo_upper && item.memo_lower && item.memo_upper !== item.memo_lower) {
+                if (upperTeeth.length > 0) processMemo(item.memo_upper, upperTeeth);
+                if (lowerTeeth.length > 0) processMemo(item.memo_lower, lowerTeeth);
+            } else {
+                const memoToUse = item.memo_upper || item.memo_lower || "";
+                if (allTeeth.length > 0) processMemo(memoToUse, allTeeth);
             }
-
-            if (item.category === "부가력") {
-                const rawType = item.type || "";
-                const mappedType = typeMapping[rawType] !== undefined ? typeMapping[rawType] : rawType;
-                if (mappedType === "X") { skippedCount++; continue; }
-
-                const finalType = mappedType || "기타";
-                const extractedImages = item.images || [];
-                const allTeeth = item.teeth && item.teeth.length > 0 ? item.teeth.map(Number) : [0];
-
-// ✨ NEW: 상악과 하악 치아 배열 반갈죽 (TypeScript 타입 명시) + 유치 데이터(50~80번대) 완벽 호환
-const upperTeeth = allTeeth.filter((t: number) => t === 0 || (t >= 10 && t < 30) || (t >= 50 && t < 70));
-const lowerTeeth = allTeeth.filter((t: number) => t === 0 || (t >= 30 && t < 50) || (t >= 70 && t < 90));
-
-const processMemo = (memoStr: string, targetTeeth: number[]) => {
-    if (targetTeeth.length === 0 || !memoStr) return;
-    let start = defaultStartStep; let end = totalSteps; let extractedNote = "";
-    // ✨ NEW: 온갖 종류의 작대기(-, –, —, ~) 및 주변 띄어쓰기까지 완벽하게 대응하는 초정밀 만능 정규식!
-    const match = memoStr.match(/\(?(\d+)(?:단계|段階)\s*[-~–—―]\s*(끝|終了|End|\d+)(?:단계|段階)?\)?\s*:\s*(.*)/i);
-    if (match) {        
-        start = parseInt(match[1], 10); 
-        end = ["끝", "終了", "end"].includes(match[2].toLowerCase()) ? totalSteps : parseInt(match[2], 10); 
-        extractedNote = match[3].trim();
-    } else { extractedNote = memoStr.trim(); }
-                        
-                    if (isNewSetup && start === 1 && ["BOS", "BC", "Bite Ramp"].includes(finalType)) { start = 0; }
-                    
-                    pendingRules.push({ type: finalType, startStep: start, endStep: end, note: extractedNote, teeth: targetTeeth, isActive: true, isIsolated: false, availableImages: extractedImages });
-                    addedCount++;
-                };
-
-                // ✨ NEW: 상/하악 메모가 서로 다르면 각각의 카드로 찢어서 2개 생성
-                if (item.memo_upper && item.memo_lower && item.memo_upper !== item.memo_lower) {
-                    if (upperTeeth.length > 0) processMemo(item.memo_upper, upperTeeth);
-                    if (lowerTeeth.length > 0) processMemo(item.memo_lower, lowerTeeth);
-                } else {
-                    // 메모가 같거나 한쪽만 있다면 그냥 합쳐서 생성
-                    const memoToUse = item.memo_upper || item.memo_lower || "";
-                    if (allTeeth.length > 0) processMemo(memoToUse, allTeeth);
-                }
-            } else if (item.category === "AT") {            
+        } else if (item.category === "AT") {            
             let start = defaultStartStep;
             const stageMatch = item.stage_step?.match(/(\d+)\s*Step/i);
             if (stageMatch) { start = parseInt(stageMatch[1], 10); }
@@ -2644,84 +2690,253 @@ const processMemo = (memoStr: string, targetTeeth: number[]) => {
             const extractedNote = item.memo ? item.memo.trim() : "";
             const allTeeth = item.teeth && item.teeth.length > 0 ? item.teeth.map(Number) : [0];
             const extractedImages = item.images || [];
-            const outMemos = item.out_memos || {}; // ✨ NEW: 복사기가 가져온 특이사항(설/협) 객체
+            const outMemos = item.out_memos || {};
 
             const normalTeeth: number[] = [];
                 
-// ✨ NEW: 치아들을 하나씩 검사해서 특이사항이 있으면 단독 카드로 찢어서 격리 생성 (TypeScript 타입 명시)
-allTeeth.forEach((t: number) => {
-    const outText = outMemos[String(t)];
-    if (outText) {
-        // ✨ NEW: 특이사항(OUT) 메모를 먼저 적고, 일반 메모가 있다면 " / " 로 이어서 결합
-        const combinedNote = extractedNote ? `${outText} / ${extractedNote}` : outText;
-        pendingRules.push({ type: "Attachment", startStep: start, endStep: start, note: combinedNote, teeth: [t], isActive: true, isIsolated: true, availableImages: extractedImages });
-        addedCount++;
-    } else {
-        normalTeeth.push(t);
-    }
-});
+            allTeeth.forEach((t: number) => {
+                const outText = outMemos[String(t)];
+                if (outText) {
+                    const combinedNote = extractedNote ? `${outText} / ${extractedNote}` : outText;
+                    pendingRules.push({ type: "Attachment", startStep: start, endStep: start, note: combinedNote, teeth: [t], isActive: true, isIsolated: true, availableImages: extractedImages });
+                    addedCount++;
+                } else {
+                    normalTeeth.push(t);
+                }
+            });
 
-            // 특이사항이 없는 나머지 평범한 치아들은 기존처럼 한 그룹으로 예쁘게 묶어서 생성
             if (normalTeeth.length > 0) {
                 pendingRules.push({ type: "Attachment", startStep: start, endStep: start, note: extractedNote, teeth: normalTeeth, isActive: true, isIsolated: false, availableImages: extractedImages });
                 addedCount++;
             }
         }            
+    }
+
+    if (pendingRules.length === 0 && timelineImages.length === 0 && summarySlideImages.length === 0) {
+        alert("선택한 슬라이드 구간에는 부가력, AT, 작업 노트, 이동 그래프 데이터가 없습니다.\n구간을 다시 확인해 주세요.");
+        if (extraOptions?.fromPptxPicker) {
+            setEpisodePicker((p) => ({ ...p, isOpen: true }));
+        }
+        return;
+    }
+
+    const initialSelectedImages: Record<number, string> = {};
+    pendingRules.forEach((rule, idx) => {
+        if (rule.availableImages && rule.availableImages.length > 0) {
+            initialSelectedImages[idx] = rule.availableImages[0];
+        }
+    });
+
+    setImportModalConfig({
+        isOpen: true, 
+        pendingRules, 
+        timelineImages,
+        summarySlideImages,
+        selectedRuleImages: initialSelectedImages,
+        selectedTimelineImage: timelineImages.length > 0 ? timelineImages[0] : null,
+        selectedSummarySlideImage: summarySlideImages.length > 0 ? summarySlideImages[0].url : null,
+        fromPptxPicker: Boolean(extraOptions?.fromPptxPicker),
+        slideRangeLabel: extraOptions?.slideRangeLabel || "",
+        isUploading: false, 
+        addedCount, 
+        skippedCount,
+        defaultStartStep
+    });
+  };
+
+  const handleImportData = async () => {
+    if (!store) return;
+    try {
+        const clipboardText = await navigator.clipboard.readText();
+        const parsedData = JSON.parse(clipboardText);
+        processParsedImportData(parsedData);
+    } catch (error) {
+        console.error("Import Error:", error);
+        alert("클립보드 데이터를 읽어오지 못했거나 올바른 데이터가 아닙니다.");
+    }
+  };
+
+  const executeSlidesAnalysis = async (
+    slidesToAnalyze: any[],
+    timelineUrls: string[],
+    summarySlidesList: { label: string; url: string }[],
+    isNewSetupFlag: boolean,
+    rangeInfoLabel: string
+  ) => {
+    setIsPptxParsing(true);
+    setEpisodePicker((p) => ({ ...p, isOpen: false }));
+    try {
+        let parsedItems: any[] = [];
+
+        if (slidesToAnalyze.length > 0) {
+            const slidesPayload = slidesToAnalyze.map((s) => ({
+                slideNumber: s.slideNumber,
+                elements: s.annotatedElements,
+            }));
+
+            const res = await fetch("/api/parse-pptx", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ slides: slidesPayload }),
+            });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.error || "서버 분석 오류");
+
+            const slideImageMap: Record<number, string[]> = {};
+            slidesToAnalyze.forEach((s) => {
+                slideImageMap[s.slideNumber] = s.compositedImages;
+            });
+
+            parsedItems = (data.result || []).map((item: any) => ({
+                ...item,
+                images: slideImageMap[item.slideNumber] || [],
+            }));
         }
 
-// ✨ NEW: 첫 번째 이미지가 존재하면 기본으로 선택 상태로 세팅
-const initialSelectedImages: Record<number, string> = {};
-pendingRules.forEach((rule, idx) => {
-    if (rule.availableImages && rule.availableImages.length > 0) {
-        // 각 룰의 첫 번째(0번 인덱스) 이미지를 미리 선택 상태로 저장
-        initialSelectedImages[idx] = rule.availableImages[0];
+        if (timelineUrls.length > 0) {
+            parsedItems.push({
+                category: "Timeline",
+                images: timelineUrls.slice(0, 5),
+            });
+        }
+
+        processParsedImportData(parsedItems, isNewSetupFlag, {
+            summarySlides: summarySlidesList,
+            fromPptxPicker: true,
+            slideRangeLabel: rangeInfoLabel,
+        });
+    } catch (err: any) {
+        console.error("PPTX Parse Error:", err);
+        alert("PPTX 분석 중 오류가 발생했습니다: " + err.message);
+        setEpisodePicker((p) => ({ ...p, isOpen: true }));
+    } finally {
+        setIsPptxParsing(false);
     }
-});
+  };
 
-setImportModalConfig({
-    isOpen: true, 
-    pendingRules, 
-    timelineImages, 
-    selectedRuleImages: initialSelectedImages, // ✨ 텅 빈 {} 대신 초기값 주입
-    selectedTimelineImage: timelineImages.length > 0 ? timelineImages[0] : null,
-    isUploading: false, 
-    addedCount, 
-    skippedCount,
-    defaultStartStep // ✨ NEW: 0인지 1인지 저장
-});
+  const processPptxFile = async (file: File) => {
+    if (!file || !store) return;
+    if (!file.name.toLowerCase().endsWith(".pptx")) {
+        alert(".pptx 형식의 파워포인트 파일만 올려주세요.");
+        return;
+    }
 
-} catch (error) {
-console.error("Import Error:", error);
-alert("클립보드 데이터를 읽어오지 못했거나 올바른 데이터가 아닙니다.");
-}
-};
+    setIsPptxParsing(true);
+    try {
+        const scanResult = await extractPptxScanResult(file);
+        if (
+            scanResult.allTargetSlides.length === 0 &&
+            scanResult.allTimelineSlides.length === 0 &&
+            scanResult.allSummarySlides.length === 0
+        ) {
+            alert("PPTX 안에서 유효한 '셋업 작업 노트' 또는 '타임라인' 슬라이드를 찾지 못했습니다.");
+            setIsPptxParsing(false);
+            return;
+        }
 
-const executeFinalImport = async () => {
+        const latestEp = scanResult.episodes[scanResult.episodes.length - 1];
+        const defaultStage = latestEp && latestEp.stages.length > 1 ? latestEp.stages[0] : "ALL";
+        const defaultIsNew = latestEp ? (latestEp.kind === "initial" && (defaultStage === "ALL" || defaultStage === 1)) : false;
+
+        setIsPptxParsing(false);
+        setEpisodePicker({
+            isOpen: true,
+            mode: "auto",
+            scanResult,
+            selectedEpisodeId: latestEp ? latestEp.id : "",
+            selectedStage: defaultStage,
+            rangeStart: latestEp ? latestEp.startSlide : 1,
+            rangeEnd: scanResult.totalSlideCount,
+            isNewSetup: defaultIsNew,
+        });
+    } catch (err: any) {
+        console.error("PPTX Scan Error:", err);
+        alert("PPTX 스캔 중 오류가 발생했습니다: " + err.message);
+        setIsPptxParsing(false);
+    }
+  };
+
+  const handlePptxUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (file) await processPptxFile(file);
+  };
+
+  const createFullCanvasImageItem = async (imageUrl: string, idSeed: number): Promise<CanvasItem> => {
+    const cw = containerRef.current?.clientWidth || 1050;
+    const ch = containerRef.current?.clientHeight || 740;
+    const pad = 16;
+
+    return new Promise((resolve) => {
+        const img = new Image();
+        img.crossOrigin = "anonymous";
+        img.onload = () => {
+            const availW = Math.max(400, cw - pad * 2);
+            const availH = Math.max(300, ch - pad * 2);
+            const scale = Math.min(availW / img.width, availH / img.height);
+            const finalW = Math.round(img.width * scale);
+            const finalH = Math.round(img.height * scale);
+            const finalX = Math.max(pad, Math.round((cw - finalW) / 2));
+            const finalY = Math.max(pad, Math.round((ch - finalH) / 2));
+            resolve({
+                id: idSeed,
+                type: "image",
+                src: imageUrl,
+                x: finalX,
+                y: finalY,
+                width: finalW,
+                height: finalH,
+                zIndex: 0,
+            });
+        };
+        img.onerror = () => {
+            resolve({
+                id: idSeed,
+                type: "image",
+                src: imageUrl,
+                x: pad,
+                y: pad,
+                width: cw - pad * 2,
+                height: Math.round((cw - pad * 2) * 0.5625),
+                zIndex: 0,
+            });
+        };
+        img.src = imageUrl;
+    });
+  };
+
+  const executeFinalImport = async () => {
     if (!store) return;
-    setImportModalConfig(p => ({ ...p, isUploading: true }));
+    setImportModalConfig((p) => ({ ...p, isUploading: true }));
 
     const base64ToBlobFallback = (base64Str: string): Blob => {
-        const parts = base64Str.split(';base64,');
-        const contentType = parts[0].replace('data:', '') || 'image/png';
+        const parts = base64Str.split(";base64,");
+        const contentType = parts[0].replace("data:", "") || "image/png";
         const raw = window.atob(parts[1] || parts[0]);
         const uInt8Array = new Uint8Array(raw.length);
-        for (let i = 0; i < raw.length; ++i) { uInt8Array[i] = raw.charCodeAt(i); }
+        for (let i = 0; i < raw.length; ++i) {
+            uInt8Array[i] = raw.charCodeAt(i);
+        }
         return new Blob([uInt8Array], { type: contentType });
     };
 
-    const compressImageToWebp = async (base64Str: string): Promise<Blob> => {
+    const compressImageToWebp = async (base64Str: string, quality = 0.85): Promise<Blob> => {
         return new Promise((resolve) => {
             const img = new Image();
             img.onload = () => {
-                const canvas = document.createElement('canvas');
+                const canvas = document.createElement("canvas");
                 canvas.width = img.width;
                 canvas.height = img.height;
-                const ctx = canvas.getContext('2d');
+                const ctx = canvas.getContext("2d");
                 if (ctx) {
                     ctx.drawImage(img, 0, 0);
-                    canvas.toBlob((blob) => {
-                        resolve(blob || base64ToBlobFallback(base64Str));
-                    }, 'image/webp', 0.8); 
+                    canvas.toBlob(
+                        (blob) => {
+                            resolve(blob || base64ToBlobFallback(base64Str));
+                        },
+                        "image/webp",
+                        quality
+                    );
                 } else {
                     resolve(base64ToBlobFallback(base64Str));
                 }
@@ -2732,34 +2947,81 @@ const executeFinalImport = async () => {
     };
 
     try {
-        if (importModalConfig.selectedTimelineImage) {
-            const blob = await compressImageToWebp(importModalConfig.selectedTimelineImage);
-            const storageRef = ref(storage, `patients/${patient.id}/graph_images/imported_${Date.now()}.webp`);
+        let uploadedSummaryNoteUrl: string | null = null;
+        let uploadedTimelineUrl: string | null = null;
+
+        if (importModalConfig.selectedSummarySlideImage) {
+            const blob = await compressImageToWebp(importModalConfig.selectedSummarySlideImage, 0.9);
+            const storageRef = ref(storage, `patients/${patient.id}/summary_images/note_slide_${Date.now()}.webp`);
             await uploadBytes(storageRef, blob);
-            const url = await getDownloadURL(storageRef);
-            const currentSummary = patient.summary || {};
-            await store.saveSummary(patient.id, { ...currentSummary, graphImage: url });
+            uploadedSummaryNoteUrl = await getDownloadURL(storageRef);
         }
 
-        // ✨ NEW: 체크 해제(비활성화)된 룰은 제외하고 활성화(isActive: true)된 룰만 필터링
-        const activeRules = importModalConfig.pendingRules.filter(r => r.isActive);
+        if (importModalConfig.selectedTimelineImage) {
+            const blob = await compressImageToWebp(importModalConfig.selectedTimelineImage, 0.88);
+            const storageRef = ref(storage, `patients/${patient.id}/graph_images/imported_${Date.now()}.webp`);
+            await uploadBytes(storageRef, blob);
+            uploadedTimelineUrl = await getDownloadURL(storageRef);
+        }
+
+        if (uploadedSummaryNoteUrl || uploadedTimelineUrl) {
+            const updatedSlides = [...slides];
+
+            if (uploadedSummaryNoteUrl) {
+                const noteCanvasItem = await createFullCanvasImageItem(uploadedSummaryNoteUrl, Date.now());
+                updatedSlides[0] = {
+                    id: updatedSlides[0]?.id || 1,
+                    items: [noteCanvasItem],
+                    penStrokes: [],
+                };
+            }
+
+            if (uploadedTimelineUrl) {
+                const graphCanvasItem = await createFullCanvasImageItem(uploadedTimelineUrl, Date.now() + 1);
+                if (updatedSlides.length < 2) {
+                    updatedSlides.push({
+                        id: Date.now() + 2,
+                        items: [graphCanvasItem],
+                        penStrokes: [],
+                    });
+                } else {
+                    updatedSlides[1] = {
+                        id: updatedSlides[1].id,
+                        items: [graphCanvasItem],
+                        penStrokes: [],
+                    };
+                }
+            }
+
+            setSlides(updatedSlides);
+            recordHistory(updatedSlides);
+            setActiveTab("summary");
+            setCurrentSlideIndex(0);
+
+            const currentSummary = patient.summary || {};
+            await store.saveSummary(patient.id, {
+                ...currentSummary,
+                ...(uploadedSummaryNoteUrl ? { image: uploadedSummaryNoteUrl } : {}),
+                ...(uploadedTimelineUrl ? { graphImage: uploadedTimelineUrl } : {}),
+                memo: JSON.stringify({ slides: updatedSlides }),
+            });
+        }
+
+        const activeRules = importModalConfig.pendingRules.filter((r) => r.isActive);
         let actualAddedCount = 0;
 
         for (let i = 0; i < activeRules.length; i++) {
-            // 원본 인덱스를 찾아야 선택된 이미지를 정확히 매핑할 수 있음
             const originalIndex = importModalConfig.pendingRules.indexOf(activeRules[i]);
-            let baseRuleData = { ...activeRules[i] };
-            
-            // DB에 넣기 전 불필요한 찌꺼기 속성 제거
+            const baseRuleData = { ...activeRules[i] };
+
             delete baseRuleData.availableImages;
             delete baseRuleData.isActive;
             const teethArray = baseRuleData.teeth || [0];
-            delete baseRuleData.teeth; 
+            delete baseRuleData.teeth;
 
             let uploadedImageUrl = null;
             const selectedImageForThisRule = importModalConfig.selectedRuleImages[originalIndex];
-            
-            // ✨ 그룹당 이미지는 딱 1번만 WebP로 최적화하여 업로드
+
             if (selectedImageForThisRule) {
                 const blob = await compressImageToWebp(selectedImageForThisRule);
                 const storageRef = ref(storage, `patients/${patient.id}/rule_images/imported_rule_${Date.now()}_${originalIndex}.webp`);
@@ -2767,7 +3029,6 @@ const executeFinalImport = async () => {
                 uploadedImageUrl = await getDownloadURL(storageRef);
             }
 
-            // ✨ DB에는 치아별로 쪼개서 넣되, 1번만 올린 동일한 이미지 주소(URL)를 재사용
             for (const t of teethArray) {
                 const finalRule = { ...baseRuleData, tooth: t };
                 if (uploadedImageUrl) finalRule.imageUrl = uploadedImageUrl;
@@ -2776,15 +3037,18 @@ const executeFinalImport = async () => {
             }
         }
 
-        alert(`✅ 임포트 완료!\n총 ${actualAddedCount}개 항목이 데이터베이스에 등록되었습니다.`);
-        setImportModalConfig(p => ({ ...p, isOpen: false, isUploading: false }));
-
+        alert(
+            `✅ 임포트 완료!\n· 룰 등록: ${actualAddedCount}개 항목\n${
+                uploadedSummaryNoteUrl ? "· Work Summary 1번 슬라이드: 작업 노트 배치 완료\n" : ""
+            }${uploadedTimelineUrl ? "· Work Summary 2번 슬라이드: 이동 그래프 배치 완료" : ""}`
+        );
+        setImportModalConfig((p) => ({ ...p, isOpen: false, isUploading: false }));
     } catch (err) {
         console.error("Upload error during import:", err);
         alert("이미지 업로드 중 오류가 발생했습니다.");
-        setImportModalConfig(p => ({ ...p, isUploading: false }));
+        setImportModalConfig((p) => ({ ...p, isUploading: false }));
     }
-};
+  };
 
 const handleSaveRules = async () => { 
     const finalType = selectedType === "기타" ? customType : selectedType; 
@@ -3218,16 +3482,74 @@ const renderFullScreenGrid = () => {
 
                     {/* 데이터 붙여넣기 버튼 (Rule 모드일 때만 우측에 노출) */}
                     {sidebarMode === 'rule' && !editingRuleId && (
-                        <Button variant="outline" size="sm" onClick={handleImportData} className="h-7 text-xs flex items-center gap-1.5 border-slate-300 text-slate-600 hover:bg-slate-100 shadow-sm" title="클립보드 데이터 임포트">
-                            <Clipboard className="w-3.5 h-3.5"/> 데이터 붙여넣기
-                        </Button>
+                        <div className="flex items-center gap-1.5">
+                            <input
+                                type="file"
+                                accept=".pptx"
+                                ref={pptxInputRef}
+                                className="hidden"
+                                onChange={handlePptxUpload}
+                            />
+                            <Button
+                                variant="outline"
+                                size="sm"
+                                disabled={isPptxParsing}
+                                onClick={() => pptxInputRef.current?.click()}
+                                className="h-7 text-xs flex items-center gap-1 border-blue-300 text-blue-600 hover:bg-blue-50 shadow-sm"
+                                title="PPTX 파일에서 자동 추출"
+                            >
+                                {isPptxParsing ? <Loader2 className="w-3.5 h-3.5 animate-spin"/> : <CloudUpload className="w-3.5 h-3.5"/>}
+                                {isPptxParsing ? "분석 중" : "PPTX"}
+                            </Button>
+                            <Button variant="outline" size="sm" onClick={handleImportData} className="h-7 text-xs flex items-center gap-1 border-slate-300 text-slate-600 hover:bg-slate-100 shadow-sm" title="클립보드 데이터 임포트">
+                                <Clipboard className="w-3.5 h-3.5"/> 붙여넣기
+                            </Button>
+                        </div>
                     )}
                 </div>
 
-                {/* 2. Rule Definition 컨텐츠 영역 (display: none 으로 데이터 보존) */}
-                <div className={cn("flex-col flex-1 overflow-hidden", sidebarMode === 'rule' ? "flex" : "hidden")}>
+
+{/* 2. Rule Definition 컨텐츠 영역 (PPTX 드래그 앤 드롭 지원) */}
+                <div
+                    className={cn("flex-col flex-1 overflow-hidden relative", sidebarMode === 'rule' ? "flex" : "hidden")}
+                    onDragOver={(e) => {
+                        if (e.dataTransfer.types.includes("Files")) {
+                            e.preventDefault();
+                            setIsPptxDragOver(true);
+                        }
+                    }}
+                    onDragLeave={(e) => {
+                        if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+                            setIsPptxDragOver(false);
+                        }
+                    }}
+                    onDrop={(e) => {
+                        setIsPptxDragOver(false);
+                        const file = e.dataTransfer.files?.[0];
+                        if (file && file.name.toLowerCase().endsWith(".pptx")) {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            processPptxFile(file);
+                        }
+                    }}
+                >
+                    {(isPptxDragOver || isPptxParsing) && (
+                        <div className="absolute inset-2 z-50 rounded-xl border-2 border-dashed border-blue-500 bg-blue-50/90 backdrop-blur-[2px] flex flex-col items-center justify-center gap-2 pointer-events-none animate-in fade-in duration-150">
+                            {isPptxParsing ? (
+                                <>
+                                    <Loader2 className="w-8 h-8 text-blue-600 animate-spin" />
+                                    <span className="text-sm font-extrabold text-blue-700">PPTX 슬라이드 및 도형 이미지 분석 중...</span>
+                                </>
+                            ) : (
+                                <>
+                                    <CloudUpload className="w-8 h-8 text-blue-600 animate-bounce" />
+                                    <span className="text-sm font-extrabold text-blue-700">여기에 PPTX 파일을 놓아 자동 입력</span>
+                                </>
+                            )}
+                        </div>
+                    )}
                     <div ref={scrollContainerRef} className="p-4 space-y-4 overflow-y-auto flex-1 scroll-smooth custom-scrollbar">
-                        
+
                         {/* ▼▼▼ 기존 Rule Form 코드 (수정 없이 그대로 유지) ▼▼▼ */}
                         <div className="space-y-1">
                             <div className="flex items-center justify-between">
@@ -4335,24 +4657,116 @@ const renderFullScreenGrid = () => {
 {importModalConfig.isOpen && (
           <div className="fixed inset-0 z-[999999] flex flex-col items-center justify-center bg-black/50 backdrop-blur-sm">
               <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-[0_20px_50px_rgba(0,0,0,0.4)] w-[900px] max-w-[90vw] max-h-[85vh] flex flex-col animate-in fade-in zoom-in-95 duration-200">
-                  <div className="flex justify-between items-center mb-4 border-b pb-3 shrink-0">
-                      <h2 className="text-lg font-bold text-slate-800 flex items-center gap-2"><ImageIcon className="w-5 h-5 text-blue-600"/> 붙여넣기 데이터 분석 완료 (이미지 매핑 및 편집)</h2>
+                <div className="flex justify-between items-center mb-4 border-b pb-3 shrink-0">
+                      <div className="flex items-center gap-2.5 flex-wrap">
+                          {/* ✨ 상단 뒤로가기 버튼 */}
+                          {importModalConfig.fromPptxPicker && (
+                              <Button
+                                  variant="outline"
+                                  size="sm"
+                                  disabled={importModalConfig.isUploading}
+                                  onClick={() => {
+                                      setImportModalConfig((p) => ({ ...p, isOpen: false }));
+                                      setEpisodePicker((p) => ({ ...p, isOpen: true }));
+                                  }}
+                                  className="h-8 px-2.5 text-xs font-extrabold border-slate-300 text-slate-700 hover:bg-slate-100"
+                              >
+                                  ← 구간 다시 선택
+                              </Button>
+                          )}
+                          <h2 className="text-lg font-bold text-slate-800 flex items-center gap-2">
+                              <ImageIcon className="w-5 h-5 text-blue-600"/> 데이터 분석 완료
+                          </h2>
+                          {/* ✨ 선택한 구간의 슬라이드 페이지 범위 및 총 장수 배지 */}
+                          {importModalConfig.slideRangeLabel && (
+                              <span className="px-2.5 py-1 rounded-full text-xs font-extrabold bg-blue-100 text-blue-700 border border-blue-200">
+                                  {importModalConfig.slideRangeLabel}
+                              </span>
+                          )}
+                      </div>
                       <button onClick={() => !importModalConfig.isUploading && setImportModalConfig(p => ({ ...p, isOpen: false }))} className="p-1.5 rounded hover:bg-slate-100 text-slate-500"><X className="w-5 h-5"/></button>
                   </div>
-                  
-                  <div className="flex-1 overflow-y-auto custom-scrollbar pr-2 space-y-6">
-                      {/* 타임라인 이미지 영역 */}
+
+                  <div className="flex-1 overflow-y-auto custom-scrollbar pr-2 space-y-5">
+                      {/* ✨ NEW: Work Summary 1번 슬라이드에 크게 넣을 작업 노트 슬라이드 선택 */}
+                      {importModalConfig.summarySlideImages.length > 0 && (
+                          <div className="bg-blue-50/60 p-4 rounded-xl border border-blue-200">
+                              <h3 className="text-sm font-bold text-blue-800 mb-1 flex items-center gap-1.5">
+                                  <Layout className="w-4 h-4"/> 작업 노트 슬라이드 ➔ Work Summary [1번 슬라이드] 전체 배치
+                              </h3>
+                              <p className="text-xs text-slate-500 mb-3">
+                                  클릭하여 1번 슬라이드에 크게 넣을 작업 노트를 선택하세요 (다시 클릭 시 제외).
+                              </p>
+                              <div className="flex gap-3 overflow-x-auto pb-2">
+                                  {importModalConfig.summarySlideImages.map((item, idx) => {
+                                      const isSelected = importModalConfig.selectedSummarySlideImage === item.url;
+                                      return (
+                                          <div
+                                              key={idx}
+                                              onClick={() =>
+                                                  setImportModalConfig((p) => ({
+                                                      ...p,
+                                                      selectedSummarySlideImage: isSelected ? null : item.url,
+                                                  }))
+                                              }
+                                              className={cn(
+                                                  "relative w-48 shrink-0 rounded-lg cursor-pointer border-[3px] transition-all overflow-hidden bg-white flex flex-col",
+                                                  isSelected
+                                                      ? "border-blue-600 shadow-md"
+                                                      : "border-slate-200 hover:border-blue-300 opacity-65"
+                                              )}
+                                          >
+                                              <img src={item.url} className="w-full h-28 object-contain bg-white" alt={item.label} />
+                                              <div className="px-2 py-1 text-[10px] font-bold text-slate-700 bg-slate-50 border-t truncate">
+                                                  {item.label}
+                                              </div>
+                                              {isSelected && (
+                                                  <div className="absolute top-1 right-1 bg-blue-600 text-white rounded-full p-0.5">
+                                                      <Check className="w-3 h-3"/>
+                                                  </div>
+                                              )}
+                                          </div>
+                                      );
+                                  })}
+                              </div>
+                          </div>
+                      )}
+
+                      {/* 타임라인 이미지 영역 -> Work Summary 2번 슬라이드 & 이동 그래프 동시 등록 */}
                       {importModalConfig.timelineImages.length > 0 && (
                           <div className="bg-purple-50/50 p-4 rounded-xl border border-purple-100">
-                              <h3 className="text-sm font-bold text-purple-800 mb-2 flex items-center gap-1.5"><TrendingUp className="w-4 h-4"/> 타임라인 이미지 ➔ 이동 그래프 자동 등록</h3>
-                              <p className="text-xs text-slate-500 mb-3">등록할 이동 그래프 이미지를 선택하세요.</p>
+                              <h3 className="text-sm font-bold text-purple-800 mb-1 flex items-center gap-1.5">
+                                  <TrendingUp className="w-4 h-4"/> 타임라인 이미지 ➔ Work Summary [2번 슬라이드] & 이동 그래프 자동 등록
+                              </h3>
+                              <p className="text-xs text-slate-500 mb-3">등록할 이동 그래프 이미지를 선택하세요 (다시 클릭 시 제외).</p>
                               <div className="flex gap-3 overflow-x-auto pb-2">
-                                  {importModalConfig.timelineImages.map((imgBase64, idx) => (
-                                      <div key={idx} onClick={() => setImportModalConfig(p => ({ ...p, selectedTimelineImage: imgBase64 }))} className={cn("relative w-40 h-28 shrink-0 rounded-lg cursor-pointer border-[3px] transition-all overflow-hidden", importModalConfig.selectedTimelineImage === imgBase64 ? "border-purple-600 shadow-md" : "border-transparent hover:border-slate-300 opacity-60")}>
-                                          <img src={imgBase64} className="w-full h-full object-cover" alt="timeline" />
-                                          {importModalConfig.selectedTimelineImage === imgBase64 && <div className="absolute top-1 right-1 bg-purple-600 text-white rounded-full p-0.5"><Check className="w-3 h-3"/></div>}
-                                      </div>
-                                  ))}
+                                  {importModalConfig.timelineImages.map((imgBase64, idx) => {
+                                      const isSelected = importModalConfig.selectedTimelineImage === imgBase64;
+                                      return (
+                                          <div
+                                              key={idx}
+                                              onClick={() =>
+                                                  setImportModalConfig((p) => ({
+                                                      ...p,
+                                                      selectedTimelineImage: isSelected ? null : imgBase64,
+                                                  }))
+                                              }
+                                              className={cn(
+                                                  "relative w-44 h-28 shrink-0 rounded-lg cursor-pointer border-[3px] transition-all overflow-hidden bg-white",
+                                                  isSelected
+                                                      ? "border-purple-600 shadow-md"
+                                                      : "border-slate-200 hover:border-purple-300 opacity-65"
+                                              )}
+                                          >
+                                              <img src={imgBase64} className="w-full h-full object-contain" alt="timeline" />
+                                              {isSelected && (
+                                                  <div className="absolute top-1 right-1 bg-purple-600 text-white rounded-full p-0.5">
+                                                      <Check className="w-3 h-3"/>
+                                                  </div>
+                                              )}
+                                          </div>
+                                      );
+                                  })}
                               </div>
                           </div>
                       )}
@@ -4441,7 +4855,333 @@ const renderFullScreenGrid = () => {
           </div>
       )}
 
-      {isGridOpen && renderFullScreenGrid()}
+{/* ✨ 누적 PPTX 자동 차수 선택 + 슬라이드 번호 직접 지정 하이브리드 모달 */}
+      {episodePicker.isOpen && episodePicker.scanResult && (
+          <div className="fixed inset-0 z-[999999] flex items-center justify-center bg-black/50 backdrop-blur-sm">
+              <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-2xl w-[600px] max-w-[92vw] flex flex-col animate-in fade-in zoom-in-95 duration-150">
+                  <div className="flex justify-between items-center border-b pb-3 mb-3">
+                      <div>
+                          <h2 className="text-base font-extrabold text-slate-800 flex items-center gap-2">
+                              <ListTree className="w-5 h-5 text-blue-600" />
+                              PPTX 불러올 구간 선택 (총 {episodePicker.scanResult.totalSlideCount}슬라이드)
+                          </h2>
+                          <p className="text-xs text-slate-500 mt-0.5">
+                              자동 분리된 차수를 고르거나, 원하는 시작 슬라이드 번호를 직접 지정할 수 있습니다.
+                          </p>
+                      </div>
+                      <button
+                          onClick={() => setEpisodePicker((p) => ({ ...p, isOpen: false }))}
+                          className="p-1 rounded hover:bg-slate-100 text-slate-400"
+                      >
+                          <X className="w-5 h-5" />
+                      </button>                                                
+                  </div>
+
+                  {/* 상단 모드 전환 탭 (자동 차수 선택 vs 슬라이드 번호 직접 입력) */}
+                  <div className="grid grid-cols-2 gap-1.5 p-1 bg-slate-100 rounded-lg mb-4">
+                      <button
+                          onClick={() => setEpisodePicker((p) => ({ ...p, mode: "auto" }))}
+                          className={cn(
+                              "py-1.5 text-xs font-extrabold rounded-md transition-all",
+                              episodePicker.mode === "auto"
+                                  ? "bg-white text-blue-600 shadow-sm"
+                                  : "text-slate-500 hover:text-slate-700"
+                          )}
+                      >
+                          자동 차수 선택 ({episodePicker.scanResult.episodes.length}개 감지)
+                      </button>
+                      <button
+                          onClick={() => setEpisodePicker((p) => ({ ...p, mode: "range" }))}
+                          className={cn(
+                              "py-1.5 text-xs font-extrabold rounded-md transition-all",
+                              episodePicker.mode === "range"
+                                  ? "bg-white text-blue-600 shadow-sm"
+                                  : "text-slate-500 hover:text-slate-700"
+                          )}
+                      >
+                          슬라이드 번호 직접 입력
+                      </button>
+                  </div>
+
+                  {episodePicker.mode === "auto" ? (
+                      <div className="space-y-2.5 max-h-[45vh] overflow-y-auto pr-1 custom-scrollbar">
+                          {episodePicker.scanResult.episodes.map((ep, idx) => {
+                              const isLatest = idx === episodePicker.scanResult!.episodes.length - 1;
+                              const isSelected = episodePicker.selectedEpisodeId === ep.id;
+                              return (
+                                  <div
+                                      key={ep.id}
+                                      onClick={() => {
+                                          const nextStage = ep.stages.length > 1 ? ep.stages[0] : "ALL";
+                                          setEpisodePicker((p) => ({
+                                              ...p,
+                                              selectedEpisodeId: ep.id,
+                                              selectedStage: nextStage,
+                                              rangeStart: ep.startSlide,
+                                              rangeEnd: ep.endSlide,
+                                              isNewSetup: ep.kind === "initial" && (nextStage === "ALL" || nextStage === 1),
+                                          }));
+                                      }}
+                                      className={cn(
+                                          "p-3.5 rounded-xl border-2 cursor-pointer transition-all flex flex-col gap-1.5",
+                                          isSelected
+                                              ? "border-blue-600 bg-blue-50/50 shadow-sm"
+                                              : "border-slate-200 hover:border-slate-300 bg-white"
+                                      )}
+                                  >
+                                      <div className="flex items-center justify-between">
+                                          <div className="flex items-center gap-2">
+                                              <span
+                                                  className={cn(
+                                                      "px-2 py-0.5 text-[10px] font-extrabold rounded-full",
+                                                      ep.kind === "initial"
+                                                          ? "bg-emerald-100 text-emerald-700"
+                                                          : ep.kind === "resetup"
+                                                          ? "bg-purple-100 text-purple-700"
+                                                          : "bg-amber-100 text-amber-700"
+                                                  )}
+                                              >
+                                                  {ep.kind === "initial" ? "초진" : ep.kind === "resetup" ? "RESETUP" : "리파인먼트"}
+                                              </span>
+                                              <span className="font-extrabold text-sm text-slate-800">{ep.title}</span>
+                                              {isLatest && (
+                                                  <span className="px-1.5 py-0.5 text-[10px] font-black bg-blue-600 text-white rounded">
+                                                      최신
+                                                  </span>
+                                              )}
+                                          </div>
+                                          <span className="text-xs font-mono font-bold text-slate-500">{ep.slideRange}</span>
+                                      </div>
+
+                                      <div className="text-xs text-slate-600 font-medium pl-1">
+                                          {ep.stepSummary} · 노트 {ep.targetSlides.length}장 / 그래프 {ep.timelineImages.length}장
+                                      </div>
+
+                                      {isSelected && ep.stages.length > 1 && (
+                                          <div className="mt-2 pt-2 border-t border-blue-200/70 flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
+                                              <span className="text-[11px] font-bold text-blue-700">불러올 Stage 선택:</span>
+                                              {ep.stages.map((stg) => (
+                                                  <button
+                                                      key={stg}
+                                                      onClick={() =>
+                                                          setEpisodePicker((p) => ({
+                                                              ...p,
+                                                              selectedStage: stg,
+                                                              isNewSetup: ep.kind === "initial" && stg === 1,
+                                                          }))
+                                                      }
+                                                      className={cn(
+                                                          "px-2.5 py-1 rounded text-xs font-extrabold border transition-all",
+                                                          episodePicker.selectedStage === stg
+                                                              ? "bg-blue-600 text-white border-blue-600"
+                                                              : "bg-white text-slate-600 border-slate-300 hover:bg-slate-50"
+                                                      )}
+                                                  >
+                                                      Stage {stg}
+                                                  </button>
+                                              ))}
+                                          </div>
+                                      )}
+                                  </div>
+                              );
+                          })}
+                      </div>
+                  ) : (
+                      /* ✨ 슬라이드 번호 직접 지정 탭 */
+                      <div className="p-4 rounded-xl border-2 border-blue-200 bg-blue-50/40 space-y-4">
+                          <div className="flex items-center gap-3">
+                              <div className="flex-1">
+                                  <label className="text-xs font-extrabold text-slate-700 block mb-1">
+                                      시작 슬라이드 번호 (이 번호부터 인식)
+                                  </label>
+                                  <input
+                                      type="number"
+                                      min={1}
+                                      max={episodePicker.scanResult.totalSlideCount}
+                                      value={episodePicker.rangeStart}
+                                      onChange={(e) =>
+                                          setEpisodePicker((p) => ({ ...p, rangeStart: Number(e.target.value) }))
+                                      }
+                                      className="w-full border-2 border-blue-400 rounded-lg px-3 py-2 text-sm font-extrabold text-blue-700 bg-white outline-none"
+                                  />
+                              </div>
+                              <span className="text-slate-400 font-bold pt-5">~</span>
+                              <div className="flex-1">
+                                  <label className="text-xs font-extrabold text-slate-700 block mb-1">
+                                      끝 슬라이드 번호 (기본: 마지막 장)
+                                  </label>
+                                  <div className="flex gap-1.5">
+                                      <input
+                                          type="number"
+                                          min={1}
+                                          max={episodePicker.scanResult.totalSlideCount}
+                                          value={episodePicker.rangeEnd}
+                                          onChange={(e) =>
+                                              setEpisodePicker((p) => ({ ...p, rangeEnd: Number(e.target.value) }))
+                                          }
+                                          className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm font-bold text-slate-700 bg-white outline-none"
+                                      />
+                                      <Button
+                                          variant="outline"
+                                          size="sm"
+                                          onClick={() =>
+                                              setEpisodePicker((p) => ({
+                                                  ...p,
+                                                  rangeEnd: p.scanResult!.totalSlideCount,
+                                              }))
+                                          }
+                                          className="h-[38px] px-2.5 text-xs font-bold shrink-0 bg-white"
+                                      >
+                                          끝까지
+                                      </Button>
+                                  </div>
+                              </div>
+                          </div>
+
+                          {/* 해당 범위 안에 들어있는 감지된 노트/타임라인 슬라이드 미리보기 */}
+                          {(() => {
+                              const matchedNotes = episodePicker.scanResult!.allTargetSlides.filter(
+                                  (s) => s.slideNumber >= episodePicker.rangeStart && s.slideNumber <= episodePicker.rangeEnd
+                              );
+                              const matchedGraphs = episodePicker.scanResult!.allTimelineSlides.filter(
+                                  (t) => t.slideNumber >= episodePicker.rangeStart && t.slideNumber <= episodePicker.rangeEnd
+                              );
+                              return (
+                                  <div className="text-xs bg-white p-3 rounded-lg border border-slate-200 text-slate-600 space-y-1">
+                                      <div className="font-extrabold text-slate-700">
+                                          선택 구간({episodePicker.rangeStart}p ~ {episodePicker.rangeEnd}p) 내 감지된 항목:
+                                      </div>
+                                      <div>
+                                          · 셋업/AT 노트:{" "}
+                                          <strong className="text-blue-600">
+                                              {matchedNotes.length > 0
+                                                  ? matchedNotes.map((s) => `${s.slideNumber}p`).join(", ")
+                                                  : "없음"}
+                                          </strong>
+                                      </div>
+                                      <div>
+                                          · 타임라인 그래프:{" "}
+                                          <strong className="text-purple-600">
+                                              {matchedGraphs.length > 0
+                                                  ? matchedGraphs.map((t) => `${t.slideNumber}p`).join(", ")
+                                                  : "없음"}
+                                          </strong>
+                                      </div>
+                                  </div>
+                              );
+                          })()}
+                      </div>
+                  )}
+
+                  {/* 하단: 시작 단계(0단계 PRE vs 1단계) 수동 확인 토글 & 실행 버튼 */}
+                  <div className="mt-4 pt-3 border-t flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 bg-slate-100 p-1 rounded-lg">
+                          <button
+                              onClick={() => setEpisodePicker((p) => ({ ...p, isNewSetup: true }))}
+                              className={cn(
+                                  "px-2.5 py-1 rounded text-xs font-extrabold transition-all",
+                                  episodePicker.isNewSetup
+                                      ? "bg-emerald-600 text-white shadow-sm"
+                                      : "text-slate-500 hover:text-slate-700"
+                              )}
+                          >
+                              신규 초진 (0단계~)
+                          </button>
+                          <button
+                              onClick={() => setEpisodePicker((p) => ({ ...p, isNewSetup: false }))}
+                              className={cn(
+                                  "px-2.5 py-1 rounded text-xs font-extrabold transition-all",
+                                  !episodePicker.isNewSetup
+                                      ? "bg-blue-600 text-white shadow-sm"
+                                      : "text-slate-500 hover:text-slate-700"
+                              )}
+                          >
+                              리파인/Stage2+ (1단계~)
+                          </button>
+                      </div>
+
+                      <div className="flex gap-2">
+                          <Button variant="outline" onClick={() => setEpisodePicker((p) => ({ ...p, isOpen: false }))}>
+                              취소
+                          </Button>
+                          <Button
+                              className="bg-blue-600 hover:bg-blue-700 font-bold"
+                              onClick={() => {
+                                  const sr = episodePicker.scanResult!;
+                                  if (episodePicker.mode === "auto") {
+                                      const target = sr.episodes.find((e) => e.id === episodePicker.selectedEpisodeId);
+                                      if (!target) return;
+                                      const slides =
+                                          episodePicker.selectedStage === "ALL"
+                                              ? target.targetSlides
+                                              : target.targetSlides.filter(
+                                                    (s) => !s.stageNum || s.stageNum === episodePicker.selectedStage
+                                                );
+                                      const timelines =
+                                          episodePicker.selectedStage === "ALL"
+                                              ? target.timelineImages.map((t) => t.url)
+                                              : target.timelineImages
+                                                    .filter((t) => !t.stageNum || t.stageNum === episodePicker.selectedStage)
+                                                    .map((t) => t.url);
+                                      const summaries =
+                                          episodePicker.selectedStage === "ALL"
+                                              ? target.summarySlides.map((s) => ({ label: s.label, url: s.url }))
+                                              : target.summarySlides
+                                                    .filter((s) => !s.stageNum || s.stageNum === episodePicker.selectedStage)
+                                                    .map((s) => ({ label: s.label, url: s.url }));
+                                      const pageCount = Math.max(1, target.endSlide - target.startSlide + 1);
+                                      const stageText = episodePicker.selectedStage === "ALL" ? "" : ` · Stage ${episodePicker.selectedStage}`;
+                                      const rangeLabel = `${target.title}${stageText} (${target.startSlide}p ~ ${target.endSlide}p · 총 ${pageCount}장 / 전체 ${sr.totalSlideCount}p)`;
+                                      executeSlidesAnalysis(slides, timelines, summaries, episodePicker.isNewSetup, rangeLabel);
+                                    } else {
+                                        const sPage = Math.min(episodePicker.rangeStart, episodePicker.rangeEnd);
+                                        const ePage = Math.max(episodePicker.rangeStart, episodePicker.rangeEnd);
+                                        const rawSlides = sr.allTargetSlides.filter(
+                                            (s) => s.slideNumber >= sPage && s.slideNumber <= ePage
+                                        );
+                                        // ✨ 직접 지정한 범위 안에 수정본이 포함되어 있다면 가장 최신 수정본만 남김 (중복 방지)
+                                        const maxRevInRange = rawSlides.reduce(
+                                            (max, s) => Math.max(max, s.revisionVersion || 0),
+                                            0
+                                        );
+                                        const slides =
+                                            maxRevInRange > 0
+                                                ? rawSlides.filter((s) => s.revisionVersion === maxRevInRange)
+                                                : rawSlides;
+  
+                                        const rawTimelines = sr.allTimelineSlides.filter(
+                                            (t) => t.slideNumber >= sPage && t.slideNumber <= ePage
+                                        );
+                                        const maxTlRevInRange = rawTimelines.reduce(
+                                            (max, t) => Math.max(max, t.revisionVersion || 0),
+                                            0
+                                        );
+                                        const timelines = (
+                                            maxRevInRange > 0 && maxTlRevInRange > 0
+                                                ? rawTimelines.filter((t) => t.revisionVersion === maxTlRevInRange)
+                                                : rawTimelines
+                                        ).map((t) => t.url);
+  
+                                        // ✨ 오직 '쉘 작업 노트'만 포함 (없으면 빈 배열 -> 모달에서 자동 숨김)
+                                        const summaries = sr.allSummarySlides
+                                            .filter((s) => s.slideNumber >= sPage && s.slideNumber <= ePage && s.kind === "shell")
+                                            .reverse()
+                                            .map((s) => ({ label: s.label, url: s.url }));
+  
+                                        const pageCount = Math.max(1, ePage - sPage + 1);
+                                        const rangeLabel = `직접 지정 구간 (${sPage}p ~ ${ePage}p · 총 ${pageCount}장 / 전체 ${sr.totalSlideCount}p)`;
+                                        executeSlidesAnalysis(slides, timelines, summaries, episodePicker.isNewSetup, rangeLabel);
+                                    }                                  
+                              }}
+                          >
+                              이 구간 분석하기
+                          </Button>                          
+                      </div>
+                  </div>
+              </div>
+          </div>
+      )}
+     {isGridOpen && renderFullScreenGrid()}
     </>
   );
 }
